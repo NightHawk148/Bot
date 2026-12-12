@@ -173,6 +173,7 @@ def storage_read(name: str):
 
 SETTINGS_KEY = 'settings.json'
 DEFAULT_SETTINGS = {
+    'FAMILY_NAME': 'Nighthawk',  # ime familije, zasebno za svaki server
     # INF event
     'CHANNEL_ID': 0,
     'MAX_SLOTS': 10,
@@ -360,8 +361,28 @@ TIMEZONE = pytz.timezone('Europe/Zagreb')
 # ==========================================
 # THEME — NIGHTHAWK (tamna podloga, krem + crveno oko)
 # ==========================================
-BRAND_NAME   = "NIGHTHAWK"
-BRAND_FOOTER = "NIGHTHAWK"
+def family_name(gid=None):
+    """Ime familije trenutnog servera; stari serveri zadržavaju Nighthawk."""
+    value = _gs(gid).FAMILY_NAME
+    return value.strip() if isinstance(value, str) and value.strip() else 'Nighthawk'
+
+
+def validate_family_name(value):
+    value = value.strip()
+    if not 1 <= len(value) <= 32 or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise ValueError("Ime familije mora imati 1–32 znaka, bez novih redova i kontrolnih znakova.")
+    return value
+
+
+def save_family_name(gid, value):
+    value = validate_family_name(value)
+    st = _gs(gid)
+    data = {k: getattr(st, k) for k in DEFAULT_SETTINGS}
+    data['FAMILY_NAME'] = value
+    if not _gwrite(SETTINGS_KEY, data, gid):
+        raise OSError("Ime nije spremljeno. Provjeri spremište bota i pokušaj ponovo.")
+    st.FAMILY_NAME = value
+    return value
 NH_CREAM = 0xE8DCC4   # krem iz natpisa (zadana boja svih embeda)
 NH_RED   = 0xC0392B   # crveno oko (zaključano / upozorenje)
 NH_GREY  = 0x4B4F54   # neaktivno
@@ -372,11 +393,13 @@ class NHEmbed(discord.Embed):
     def __init__(self, *args, **kwargs):
         kwargs.setdefault('color', NH_CREAM)
         super().__init__(*args, **kwargs)
-        self.set_footer(text=BRAND_FOOTER)
+        self._family_footer = family_name()
+        self.set_footer(text=self._family_footer)
 
     def set_footer(self, *, text=None, icon_url=None):
-        if text and BRAND_FOOTER not in text:
-            text = f"{text} · {BRAND_FOOTER}"
+        brand = self._family_footer
+        if text and text != brand and not text.endswith(f" · {brand}"):
+            text = f"{text} · {brand}"
         return super().set_footer(text=text, icon_url=icon_url or LOGO_URL)
 
 # ==========================================
@@ -657,7 +680,7 @@ def build_embed():
                       _G.PRIORITY_ROLE_ID, vc_ids, _G.MONITOR_VC_ID)
     info = [("Vrijeme", f":{str(_G.START_MINUTE).zfill(2)} → :{str(_G.END_MINUTE).zfill(2)}\nizvlačenje :{str(_G.DRAW_MINUTE).zfill(2)}")]
     return build_nh_list_embed(
-        title="NIGHTHAWK — INF Lista",
+        title=f"{family_name()} — INF Lista",
         subtitle=f"Prvih **{_G.MAX_SLOTS}** ulazi na listu — nasumični pobjednik vozi **Ammo Car**.",
         lines=lines, count=len(_G.current_participants), max_slots=_G.MAX_SLOTS,
         locked=_G.join_button_locked, info=info,
@@ -668,9 +691,9 @@ def build_embed():
 # ==========================================
 # SETUP WIZARD: MODALS + VIEW
 # ==========================================
-class SetupModal(discord.ui.Modal, title="⚙️ Nighthawk — INF Konfiguracija"):
+class SetupModal(discord.ui.Modal, title="⚙️ INF Konfiguracija"):
     def __init__(self, guild_id: int):
-        super().__init__()
+        super().__init__(title=f"⚙️ {family_name(guild_id)} — INF"[:45])
         self.guild_id = guild_id
         self.kanal_id = discord.ui.TextInput(
             label="Kanal ID (desni klik na kanal → Kopiraj ID)",
@@ -1293,7 +1316,7 @@ def build_rp_embed():
     hours_str = ", ".join(f"{h:02d}:XX" for h in sorted(_G.RP_HOURS)) if _G.RP_HOURS else "*nije postavljeno*"
     info = [("Vrijeme", f":{str(_G.RP_START_MINUTE).zfill(2)} → :{str(_G.RP_END_MINUTE).zfill(2)}\nizvlačenje :{str(_G.RP_DRAW_MINUTE).zfill(2)}")]
     return build_nh_list_embed(
-        title="NIGHTHAWK — RP Lista",
+        title=f"{family_name()} — RP Lista",
         subtitle=f"Roleplay event — prvih **{_G.RP_MAX_SLOTS}** dobiva ulaznicu. Sati: {hours_str}",
         lines=lines, count=len(_G.rp_current_participants), max_slots=_G.RP_MAX_SLOTS,
         locked=_G.rp_join_button_locked, info=info,
@@ -1308,7 +1331,7 @@ def build_biz_embed():
                       _G.BIZ_PRIORITY_ROLE_ID, vc_ids, _G.BIZ_MONITOR_VC_ID)
     info = [("Vrijeme", f"{format_biz_time_range()}\nizvlačenje :{str(_G.BIZ_DRAW_MINUTE).zfill(2)}")]
     return build_nh_list_embed(
-        title="NIGHTHAWK — BIZ Lista",
+        title=f"{family_name()} — BIZ Lista",
         subtitle=f"Business event — prvih **{_G.BIZ_MAX_SLOTS}** dobiva mjesto.",
         lines=lines, count=len(_G.biz_current_participants), max_slots=_G.BIZ_MAX_SLOTS,
         locked=_G.biz_join_button_locked, info=info,
@@ -1754,9 +1777,9 @@ async def biz_event_scheduler():
 # ==========================================
 # RP SETUP — MODALS & VIEW
 # ==========================================
-class RPSetupModal(discord.ui.Modal, title="⚙️ Nighthawk — RP Konfiguracija"):
+class RPSetupModal(discord.ui.Modal, title="⚙️ RP Konfiguracija"):
     def __init__(self, guild_id: int):
-        super().__init__()
+        super().__init__(title=f"⚙️ {family_name(guild_id)} — RP"[:45])
         self.guild_id = guild_id
         self.kanal_id = discord.ui.TextInput(
             label="Kanal ID za RP event",
@@ -2041,9 +2064,9 @@ def _parse_biz_time_token(token):
     return None, minute, False
 
 
-class BIZSetupModal(discord.ui.Modal, title="⚙️ Nighthawk — BIZ Konfiguracija"):
+class BIZSetupModal(discord.ui.Modal, title="⚙️ BIZ Konfiguracija"):
     def __init__(self, guild_id: int):
-        super().__init__()
+        super().__init__(title=f"⚙️ {family_name(guild_id)} — BIZ"[:45])
         self.guild_id = guild_id
         self.initial_draw = str(_G.BIZ_DRAW_MINUTE)
         self.kanal_id = discord.ui.TextInput(
@@ -2378,7 +2401,7 @@ async def setuprp(interaction: discord.Interaction):
     vc_val = f":{str(_G.RP_VC_REMIND_MINUTE).zfill(2)}" if _G.RP_VC_REMIND_MINUTE is not None else "*isključen*"
     hrs_val = ", ".join(f"{h:02d}:XX" for h in sorted(_G.RP_HOURS)) if _G.RP_HOURS else "*nije postavljeno*"
 
-    embed = NHEmbed(title="⚙️ Nighthawk — RP Setup", color=NH_CREAM,
+    embed = NHEmbed(title=f"⚙️ {family_name()} — RP Setup", color=NH_CREAM,
         description="Klikni gumbe ispod za postavljanje RP eventa.")
     embed.add_field(name="📡 Kanal", value=ch_val, inline=True)
     embed.add_field(name="⏰ Start/kraj", value=f":{str(_G.RP_START_MINUTE).zfill(2)} → :{str(_G.RP_END_MINUTE).zfill(2)}", inline=True)
@@ -2403,7 +2426,7 @@ async def setupbiz(interaction: discord.Interaction):
     vc_val = f":{str(_G.BIZ_VC_REMIND_MINUTE).zfill(2)}" if _G.BIZ_VC_REMIND_MINUTE is not None else "*isključen*"
     hrs_val = ", ".join(f"{h:02d}:XX" for h in sorted(_G.BIZ_HOURS)) if _G.BIZ_HOURS else "*nije postavljeno*"
 
-    embed = NHEmbed(title="⚙️ Nighthawk — BIZ Setup", color=NH_CREAM,
+    embed = NHEmbed(title=f"⚙️ {family_name()} — BIZ Setup", color=NH_CREAM,
         description="Klikni gumbe ispod za postavljanje BIZ eventa.")
     embed.add_field(name="📡 Kanal", value=ch_val, inline=True)
     embed.add_field(name="⏰ Start/kraj", value=format_biz_time_range(), inline=True)
@@ -2845,6 +2868,89 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
         pass
 
 
+class FamilyNameModal(discord.ui.Modal, title="Ime familije"):
+    def __init__(self, guild_id, author_id):
+        super().__init__()
+        self.guild_id = guild_id
+        self.author_id = author_id
+        self.name_input = discord.ui.TextInput(
+            label="Ime familije", default=family_name(guild_id),
+            placeholder="Upiši ime svoje familije", min_length=1, max_length=32,
+            required=True)
+        self.add_item(self.name_input)
+
+    async def on_submit(self, interaction):
+        if (interaction.guild_id != self.guild_id or
+                interaction.user.id != self.author_id or
+                not interaction.user.guild_permissions.administrator):
+            await interaction.response.send_message("❌ Samo administrator koji je otvorio /setup može mijenjati ime.", ephemeral=True)
+            return
+        _cur_gid.set(self.guild_id)
+        try:
+            save_family_name(self.guild_id, self.name_input.value)
+        except (ValueError, OSError) as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+            return
+        await interaction.response.edit_message(
+            embed=family_setup_embed(), view=FamilySetupView(self.guild_id, self.author_id))
+
+
+def family_setup_embed():
+    embed = NHEmbed(title=f"⚙️ {family_name()} — Setup",
+        description="Klikni **Ime familije** za promjenu naziva na ovom serveru.\n"
+                    "Izabrano ime koristi se u novim listama, bonusima, sferama i porukama bota.\n"
+                    "Postojeće poslane poruke ostaju nepromijenjene.")
+    embed.add_field(name="Ime familije", value=discord.utils.escape_markdown(family_name()), inline=False)
+    embed.set_footer(text="Vidljivo samo tebi • Postavke vrijede samo za ovaj server")
+    return embed
+
+
+class FamilySetupView(discord.ui.View):
+    def __init__(self, guild_id, author_id):
+        super().__init__(timeout=600)
+        self.guild_id = guild_id
+        self.author_id = author_id
+
+    async def interaction_check(self, interaction):
+        if (interaction.guild_id != self.guild_id or
+                interaction.user.id != self.author_id or
+                not interaction.user.guild_permissions.administrator):
+            await interaction.response.send_message("❌ Samo administrator koji je otvorio /setup može koristiti ovaj meni.", ephemeral=True)
+            return False
+        _cur_gid.set(self.guild_id)
+        return True
+
+    @discord.ui.button(label="Ime familije", style=discord.ButtonStyle.primary)
+    async def rename(self, interaction, button):
+        await interaction.response.send_modal(FamilyNameModal(self.guild_id, self.author_id))
+
+    @discord.ui.button(label="INF podešavanja", style=discord.ButtonStyle.secondary)
+    async def inf(self, interaction, button):
+        await setup.callback(interaction)
+
+    @discord.ui.button(label="RP podešavanja", style=discord.ButtonStyle.secondary)
+    async def rp(self, interaction, button):
+        await setuprp.callback(interaction)
+
+    @discord.ui.button(label="BIZ podešavanja", style=discord.ButtonStyle.secondary)
+    async def biz(self, interaction, button):
+        await setupbiz.callback(interaction)
+
+    @discord.ui.button(label="Bonus podešavanja", style=discord.ButtonStyle.secondary)
+    async def bonus(self, interaction, button):
+        await _open_bonus_setup(interaction)
+
+
+@bot.tree.command(name="setup", description="Postavi ime familije i otvori podešavanja bota.")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def family_setup(interaction: discord.Interaction):
+    _cur_gid.set(interaction.guild_id)
+    await interaction.response.send_message(embed=family_setup_embed(),
+        view=FamilySetupView(interaction.guild_id, interaction.user.id), ephemeral=True)
+
+
 @bot.tree.command(name="inf_setup", description="[INF] Otvara interaktivni setup wizard za konfiguraciju bota.")
 @app_commands.default_permissions(administrator=True)
 async def setup(interaction: discord.Interaction):
@@ -2860,7 +2966,7 @@ async def setup(interaction: discord.Interaction):
         mvc_val = f"**{mvc.name}**" if mvc else "*isključeno*"
         vc_val = f":{str(_G.BIZ_VC_REMIND_MINUTE).zfill(2)}" if _G.BIZ_VC_REMIND_MINUTE is not None else "*isključen*"
         hrs_val = ", ".join(f"{h:02d}:XX" for h in sorted(_G.BIZ_HOURS)) if _G.BIZ_HOURS else "*nije postavljeno*"
-        embed = NHEmbed(title="⚙️ Nighthawk — BIZ Setup", color=NH_CREAM,
+        embed = NHEmbed(title=f"⚙️ {family_name()} — BIZ Setup", color=NH_CREAM,
             description="Detektirano: BIZ kanal. Klikni gumbe ispod za postavljanje BIZ eventa.")
         embed.add_field(name="📡 Kanal", value=ch_val, inline=True)
         embed.add_field(name="⏰ Start/kraj", value=format_biz_time_range(), inline=True)
@@ -2884,7 +2990,7 @@ async def setup(interaction: discord.Interaction):
         mvc_val = f"**{mvc.name}**" if mvc else "*isključeno*"
         vc_val = f":{str(_G.RP_VC_REMIND_MINUTE).zfill(2)}" if _G.RP_VC_REMIND_MINUTE is not None else "*isključen*"
         hrs_val = ", ".join(f"{h:02d}:XX" for h in sorted(_G.RP_HOURS)) if _G.RP_HOURS else "*nije postavljeno*"
-        embed = NHEmbed(title="⚙️ Nighthawk — RP Setup", color=NH_CREAM,
+        embed = NHEmbed(title=f"⚙️ {family_name()} — RP Setup", color=NH_CREAM,
             description="Detektirano: RP kanal. Klikni gumbe ispod za postavljanje RP eventa.")
         embed.add_field(name="📡 Kanal", value=ch_val, inline=True)
         embed.add_field(name="⏰ Start/kraj", value=f":{str(_G.RP_START_MINUTE).zfill(2)} → :{str(_G.RP_END_MINUTE).zfill(2)}", inline=True)
@@ -2915,7 +3021,7 @@ async def setup(interaction: discord.Interaction):
         inf_val = "❓ Nije postavljeno"
 
     embed = NHEmbed(
-        title="⚙️ Nighthawk — INF Setup",
+        title=f"⚙️ {family_name()} — INF Setup",
         description=(
             "**Trenutne postavke** prikazane su ispod.\n"
             "Klikni **🔧 Postavi konfiguraciju** da otvoriš formu.\n"
@@ -3604,7 +3710,7 @@ async def help_command(interaction: discord.Interaction):
 
     vc_remind_val = f":{str(_G.VC_REMIND_MINUTE).zfill(2)}" if _G.VC_REMIND_MINUTE is not None else "*(isključeno)*"
 
-    embed1 = NHEmbed(title="Nighthawk — INF Komande (1/2)", color=NH_CREAM)
+    embed1 = NHEmbed(title=f"{family_name()} — INF Komande (1/2)", color=NH_CREAM)
     embed1.add_field(name="/inf_setup", value="Interaktivni wizard — postavi kanal, vremena, slotove, VC podsjetnik i priority rolu kroz formu.", inline=False)
     embed1.add_field(name="/inf_force_start", value="Ručno pokreće event odmah.", inline=False)
     embed1.add_field(name="/inf_force_end", value="Zaustavlja trenutni event bez izvlačenja pobjednika.", inline=False)
@@ -3622,7 +3728,7 @@ async def help_command(interaction: discord.Interaction):
     embed1.add_field(name="/inf_kick @korisnik", value="Makni korisnika s liste dok je event aktivan.", inline=False)
     embed1.set_footer(text="Nastavak u sljedećoj poruci →")
 
-    embed2 = NHEmbed(title="Nighthawk — INF Komande (2/2)", color=NH_CREAM)
+    embed2 = NHEmbed(title=f"{family_name()} — INF Komande (2/2)", color=NH_CREAM)
     embed2.add_field(name="/ban @korisnik", value="Zabranjuje korisniku ulaz na listu.", inline=False)
     embed2.add_field(name="/unban @korisnik", value="Uklanja ban — korisnik može ponovo ući na listu.", inline=False)
     embed2.add_field(name="/banlist", value="Prikaži sve trenutno banirane korisnike.", inline=False)
@@ -3723,7 +3829,7 @@ async def zadnja_lista(interaction: discord.Interaction, vrsta: app_commands.Cho
     ts = int(datetime.fromisoformat(snap['ts']).timestamp())
     none = discord.AllowedMentions.none()
     if vrsta.value == 'bonus':
-        embeds = build_bonus_embeds(f"Nighthawk — Bonusi (spremljeno)", totals=snap['totals'])
+        embeds = build_bonus_embeds(f"{family_name()} — Bonusi (spremljeno)", totals=snap['totals'])
         embeds[0].description = f"Spremljeno: <t:{ts}:F>\n\n" + (embeds[0].description or "")
         await interaction.response.send_message(embeds=embeds[:10], ephemeral=not javno, allowed_mentions=none)
         return
@@ -3981,7 +4087,7 @@ async def _bonus_weekly_scheduler_once():
         return
     if channel is not None:
         try:
-            await _send_bonus_table(channel, "Nighthawk — Bonusi (kraj tjedna)")
+            await _send_bonus_table(channel, f"{family_name()} — Bonusi (kraj tjedna)")
             await channel.send("🔄 Tablica je resetirana. Novi tjedan kreće!")
         except Exception as e:
             print(f"⚠️ Bonus ispis greška: {e}")
@@ -4052,7 +4158,7 @@ def _chunk_lines(lines, limit=1900):
 
 def _bonus_start_embed():
     return NHEmbed(
-        title="Nighthawk — Unos bonusa AKTIVAN",
+        title=f"{family_name()} — Unos bonusa AKTIVAN",
         description=(
             "Piši **@korisnik iznos** — npr. `@jakov 10000`.\n"
             "Možeš cijelu listu odjednom (svaki u novi red). Iznosi se **zbrajaju** za tjedan.\n"
@@ -4202,12 +4308,12 @@ async def event_kraj(interaction: discord.Interaction):
 
 @bot.tree.command(name="bonus_tablica", description="Prikazuje trenutnu tjednu tablicu bonusa.")
 async def bonus_tablica(interaction: discord.Interaction):
-    embeds = build_bonus_embeds("Nighthawk — Bonusi (trenutno stanje)")
+    embeds = build_bonus_embeds(f"{family_name()} — Bonusi (trenutno stanje)")
     await interaction.response.send_message(embeds=embeds[:10], allowed_mentions=discord.AllowedMentions.none())
 
 @bot.tree.command(name="evtab", description="Ispis tablice bonusa (skraćenica za /bonus_tablica).")
 async def evtab(interaction: discord.Interaction):
-    embeds = build_bonus_embeds("Nighthawk — Bonusi (trenutno stanje)")
+    embeds = build_bonus_embeds(f"{family_name()} — Bonusi (trenutno stanje)")
     await interaction.response.send_message(embeds=embeds[:10], allowed_mentions=discord.AllowedMentions.none())
 
 @bot.tree.command(name="bonus_dodaj", description="Ručno dodaj bonus korisniku.")
@@ -4246,7 +4352,7 @@ async def bonus_ispis(interaction: discord.Interaction):
     if channel is None:
         await interaction.response.send_message("❌ Bonus kanal nije postavljen. Upiši /event u željenom kanalu.", ephemeral=True); return
     await interaction.response.send_message("📤 Ispisujem tablicu...", ephemeral=True)
-    await _send_bonus_table(channel, "Nighthawk — Bonusi (trenutno stanje)")
+    await _send_bonus_table(channel, f"{family_name()} — Bonusi (trenutno stanje)")
 
 @bot.tree.command(name="bonus_reset", description="Briše cijelu tablicu bonusa (traži potvrdu).")
 @app_commands.default_permissions(administrator=True)
@@ -4298,7 +4404,7 @@ def _bonus_setup_embed(guild: discord.Guild):
     ch_val = ch.mention if ch else "❌ Nije postavljen"
     role_val = ", ".join(f"<@&{r}>" for r in _G.BONUS['role_ids']) or "*samo admini*"
     status = "🟢 AKTIVAN" if _G.BONUS['active'] else "🔴 ZAUSTAVLJEN"
-    embed = NHEmbed(title="⚙️ Nighthawk — Bonus Setup", color=NH_CREAM,
+    embed = NHEmbed(title=f"⚙️ {family_name()} — Bonus Setup", color=NH_CREAM,
         description="Klikni gumbe ispod za postavljanje tjednih bonusa.\nUnos: `@korisnik iznos` u bonus kanalu dok je unos aktivan.")
     embed.add_field(name="📡 Kanal", value=ch_val, inline=True)
     embed.add_field(name="📥 Unos", value=status, inline=True)
@@ -4308,9 +4414,9 @@ def _bonus_setup_embed(guild: discord.Guild):
     embed.set_footer(text="Vidljivo samo tebi")
     return embed
 
-class BonusSetupModal(discord.ui.Modal, title="⚙️ Nighthawk — Bonus Konfiguracija"):
+class BonusSetupModal(discord.ui.Modal, title="⚙️ Bonus Konfiguracija"):
     def __init__(self, guild_id: int):
-        super().__init__()
+        super().__init__(title=f"⚙️ {family_name(guild_id)} — Bonus"[:45])
         self.guild_id = guild_id
         self.kanal_id = discord.ui.TextInput(
             label="Kanal ID za bonuse",
@@ -4488,7 +4594,7 @@ class BonusSetupView(discord.ui.View):
     @discord.ui.button(label="📋 Tablica", style=discord.ButtonStyle.secondary)
     async def table(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not self._check(interaction): await self._deny(interaction); return
-        await interaction.response.send_message(embeds=build_bonus_embeds("Nighthawk — Bonusi (trenutno stanje)")[:10],
+        await interaction.response.send_message(embeds=build_bonus_embeds(f"{family_name()} — Bonusi (trenutno stanje)")[:10],
                                                 ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
     @discord.ui.button(label="📤 Ispiši u kanal", style=discord.ButtonStyle.secondary)
@@ -4498,7 +4604,7 @@ class BonusSetupView(discord.ui.View):
         if channel is None:
             await interaction.response.send_message("❌ Kanal nije postavljen — klikni 🔧 Konfiguracija.", ephemeral=True); return
         await interaction.response.send_message("📤 Ispisujem tablicu...", ephemeral=True)
-        await _send_bonus_table(channel, "Nighthawk — Bonusi (trenutno stanje)")
+        await _send_bonus_table(channel, f"{family_name()} — Bonusi (trenutno stanje)")
 
     @discord.ui.button(label="🗑️ Reset tablice", style=discord.ButtonStyle.danger)
     async def reset(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -4527,7 +4633,7 @@ async def bonussetup(interaction: discord.Interaction):
 # HELP KOMANDE
 # ==========================================
 def _help_embeds_general():
-    e1 = NHEmbed(title="Nighthawk — Sve komande (1/2)", color=NH_CREAM)
+    e1 = NHEmbed(title=f"{family_name()} — Sve komande (1/2)", color=NH_CREAM)
     e1.add_field(name="🔹 Opće", value=(
         "`/help` — ova poruka\n`/inf_help` `/rp_help` `/biz_help` `/bonushelp` — detalji po eventu\n"
         "`/ping` — latencija bota\n`/evtab` — trenutna tablica bonusa"), inline=False)
@@ -4537,7 +4643,7 @@ def _help_embeds_general():
         "`/ban` `/unban` `/banlist` `/blacklist_user` `/unblacklist_user` `/blacklist_list`\n"
         "`/inf_set_channel` `/inf_set_slots` `/inf_set_time` `/inf_set_draw` `/inf_set_priority_role` `/inf_clear_priority_role`\n"
         "`/inf_set_vc_remind` `/inf_set_vc_remind_off` `/inf_vc_remind` `/inf_set_monitor_vc` `/inf_set_monitor_vc_off`"), inline=False)
-    e2 = NHEmbed(title="Nighthawk — Sve komande (2/2)", color=NH_CREAM)
+    e2 = NHEmbed(title=f"{family_name()} — Sve komande (2/2)", color=NH_CREAM)
     e2.add_field(name="🎭 RP", value=(
         "`/rp_setup` `/rp_force_start` `/rp_force_end` `/rp_reroll` `/rp_winner` `/rp_history`\n"
         "`/rp_status` `/rp_remind` `/rp_vc_remind` `/rp_add` `/rp_kick` `/rp_blokira_inf`"), inline=False)
@@ -4569,7 +4675,7 @@ async def help_all(interaction: discord.Interaction):
 @bot.tree.command(name="rp_help", description="Prikazuje sve RP komande.")
 @app_commands.default_permissions(administrator=True)
 async def helprp(interaction: discord.Interaction):
-    e = NHEmbed(title="Nighthawk — RP Komande", color=NH_CREAM)
+    e = NHEmbed(title=f"{family_name()} — RP Komande", color=NH_CREAM)
     e.add_field(name="/rp_setup", value="Interaktivni wizard — kanal, vremena, slotovi, sati (max 3x/dan), priority rola, VC lampice.", inline=False)
     e.add_field(name="/rp_force_start", value="Ručno pokreće RP event odmah.", inline=False)
     e.add_field(name="/rp_force_end", value="Zaustavlja RP event bez izvlačenja.", inline=False)
@@ -4588,7 +4694,7 @@ async def helprp(interaction: discord.Interaction):
 @bot.tree.command(name="biz_help", description="Prikazuje sve BIZ komande.")
 @app_commands.default_permissions(administrator=True)
 async def helpbiz(interaction: discord.Interaction):
-    e = NHEmbed(title="Nighthawk — BIZ Komande", color=NH_CREAM)
+    e = NHEmbed(title=f"{family_name()} — BIZ Komande", color=NH_CREAM)
     e.add_field(name="/biz_setup", value="Interaktivni wizard — kanal, vremena, slotovi, sati (max 2x/dan), priority rola, VC lampice.", inline=False)
     e.add_field(name="/biz_force_start", value="Ručno pokreće BIZ event odmah.", inline=False)
     e.add_field(name="/biz_force_end", value="Zaustavlja BIZ event bez izvlačenja.", inline=False)
@@ -4604,7 +4710,7 @@ async def helpbiz(interaction: discord.Interaction):
     await interaction.response.send_message(embed=e, ephemeral=True)
 
 def _bonus_help_embed():
-    e = NHEmbed(title="Nighthawk — Bonus Komande", color=NH_CREAM)
+    e = NHEmbed(title=f"{family_name()} — Bonus Komande", color=NH_CREAM)
     e.add_field(name="/bonussetup  ili  /eventsetup", value="Interaktivni wizard — kanal, dan i sat ispisa/reseta, rola za unos, pokreni/zaustavi unos, tablica, reset.", inline=False)
     e.add_field(name="/event  ili  /bonusadd", value="Pokreće unos bonusa u kanalu i dodaje listu. Piši `@korisnik iznos` (npr. `@jakov 10000`) — bot zbraja. Listu možeš poslati u jednoj poruci: `/event` pa u novim redovima `@jakov 10000`, `@leon 1000`...", inline=False)
     e.add_field(name="/bonusmin", value="Oduzima bonus označenima: `@jakov 20000` → jakovu se oduzima 20.000. Radi i lista: `@jakov 20000 @leon 500` (ili poruka `/bonusmin` + novi redovi).", inline=False)
@@ -4727,7 +4833,7 @@ def build_sfere_embed(ev):
         t = _sfere_target(ev)
         info.insert(0, ("Sfera", f"{md[1]} {md[0]} — {md[2]}" + (f" **{t}**" if t else "")))
     return build_nh_list_embed(
-        title=f"NIGHTHAWK — Sfere Lista · {md[0]}" if md else "NIGHTHAWK — Sfere Lista",
+        title=f"{family_name()} — Sfere Lista · {md[0]}" if md else f"{family_name()} — Sfere Lista",
         subtitle=(f"Sfere ({md[2]}{' ' + _sfere_target(ev) if _sfere_target(ev) else ''}) — " if md else "Sfere — ") + f"prvih **{ev['max_slots']}** dobiva mjesto. Lista se zatvara <t:{ts}:R>.",
         lines=lines, count=len(ev['participants']), max_slots=ev['max_slots'],
         locked=ev['locked'], info=info,
@@ -5136,7 +5242,7 @@ async def sfere_panel(interaction: discord.Interaction):
         await interaction.response.send_message("❌ Ne mogu pronaći kanal.", ephemeral=True); return
     await interaction.response.defer(ephemeral=True)
     embed = NHEmbed(
-        title="NIGHTHAWK — Sfere",
+        title=f"{family_name()} — Sfere",
         description=(
             "Klikni **⚔️ Napad** (napadamo) ili **🛡️ Obrana** (branimo) — bot će te pitati kad se lista zatvara i objaviti je.\n"
             f"U to vrijeme nestaje poruka za ulazak i stiže gotov popis, koji se briše **{SFERE_LIST_DELETE_MIN} min** poslije. "
@@ -5908,7 +6014,7 @@ async def on_ready():
     print(f"💾 Spremanje: {_storage_backend_text()}")
     _migrate_legacy_storage()
     try:
-        await bot.change_presence(activity=discord.Activity(type=discord.ActivityType.watching, name="Nighthawk"))
+        await bot.change_presence(activity=discord.Activity(type=discord.ActivityType.watching, name="Familija • /setup"))
     except Exception as e:
         print(f"⚠️ presence: {e}")
     # Jednokratno postavljanje avatara: postavi env SET_AVATAR=1, pokreni bota jednom, pa makni varijablu.
@@ -6004,9 +6110,9 @@ async def on_guild_join(guild):
     for channel in guild.text_channels:
         if channel.permissions_for(guild.me).send_messages:
             embed = NHEmbed(
-                title="Nighthawk — Setup",
+                title=f"{family_name()} — Setup",
                 description=(
-                    "Hvala što si me dodao/la! Koristi slash komande za postavljanje:\n\n"
+                    "Hvala što si me dodao/la! Koristi `/setup` za ime familije i podešavanja:\n\n"
                     f"**1.** `/inf_set_channel` — odaberi kanal za events\n"
                     f"**2.** `/inf_set_time` — postavi minute starta i kraja\n"
                     f"**3.** `/inf_set_draw` — postavi minutu izvlačenja\n\n"
