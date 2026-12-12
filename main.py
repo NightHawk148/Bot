@@ -9,6 +9,8 @@ import pytz
 import os
 import json
 import io
+import copy as _copy
+import contextvars as _contextvars
 
 # ==========================================
 # CONFIGURATION
@@ -203,92 +205,154 @@ DEFAULT_SETTINGS = {
     'BIZ_HOURS': [],
 }
 
-def load_settings():
-    data = DEFAULT_SETTINGS.copy()
-    # Fallback na environment varijable (kompatibilnost sa starim botom)
-    env_channel = os.environ.get('CHANNEL_ID', '0')
-    try:
-        env_cid = int(env_channel)
-        if env_cid != 0:
-            data['CHANNEL_ID'] = env_cid
-    except ValueError:
-        pass
-    saved = storage_read(SETTINGS_KEY)
-    if isinstance(saved, dict):
-        for key in DEFAULT_SETTINGS:
-            if key in saved:
-                data[key] = saved[key]
-    return data
+# ==========================================
+# PO SERVERU: svaki Discord server ima SVOJE postavke i stanje (GuildState)
+#  - u bazi/datotekama svaki server ima vlastite zapise: g<ID_SERVERA>_settings.json, g<ID>_state.json,
+#    g<ID>_archive.json, g<ID>_bonus.json, g<ID>_sfere.json, g<ID>_sfere_settings.json
+#  - u kodu se postavke i stanje čitaju/pišu preko `_G.IME` (npr. `_G.CHANNEL_ID`) i uvijek se odnose
+#    na server u kojem se trenutno izvršava komanda / gumb / scheduler (contextvar `_cur_gid`)
+# ==========================================
+STATE_KEY = 'state.json'
+LEGACY_MIGRATION_MARKER = 'legacy_guild_migration.json'
+
+_cur_gid = _contextvars.ContextVar('cur_gid', default=0)
+_GUILD_STATES = {}
+
+
+def _gkey(gid, base: str) -> str:
+    return f"g{int(gid)}_{base}"
+
+
+def _gread(base: str, gid=None):
+    """Pročitaj zapis `base` za server `gid` (zadano: trenutni server). Bez servera (DM) nema spremanja."""
+    gid = int(_cur_gid.get() if gid is None else gid)
+    if not gid:
+        return None
+    return storage_read(_gkey(gid, base))
+
+
+def _gwrite(base: str, data, gid=None) -> bool:
+    gid = int(_cur_gid.get() if gid is None else gid)
+    if not gid:
+        return True   # DM / nema servera: ništa se ne sprema
+    return storage_write(_gkey(gid, base), data)
+
+
+class GuildState:
+    """Sve postavke i stanje jednog servera. Ništa se ne dijeli s drugim serverima."""
+
+    def __init__(self, gid):
+        self.gid = int(gid)
+        # --- postavke (INF / RP / BIZ)
+        for k, v in DEFAULT_SETTINGS.items():
+            setattr(self, k, _copy.deepcopy(v))
+        saved = _gread(SETTINGS_KEY, self.gid)
+        if isinstance(saved, dict):
+            for k in DEFAULT_SETTINGS:
+                if k in saved:
+                    setattr(self, k, saved[k])
+        # --- stanje INF
+        self.last_winner_id = None
+        self.winner_history = []
+        self.current_participants = []
+        self.participant_names = {}
+        self.event_active = False
+        self.join_button_locked = False
+        self.current_event_message = None
+        self.inf_bot_online = None
+        self.inf_event_msg_ids = []
+        # --- stanje RP
+        self.rp_last_winner_id = None
+        self.rp_winner_history = []
+        self.rp_current_participants = []
+        self.rp_participant_names = {}
+        self.rp_event_active = False
+        self.rp_join_button_locked = False
+        self.rp_current_event_message = None
+        # --- stanje BIZ
+        self.biz_last_winner_id = None
+        self.biz_winner_history = []
+        self.biz_current_participants = []
+        self.biz_participant_names = {}
+        self.biz_event_active = False
+        self.biz_join_button_locked = False
+        self.biz_current_event_message = None
+        # --- ban lista / blacklist
+        self.BAN_USERS = set()
+        self.BLACKLIST_USERS = set()
+        # --- bonus, arhiva, sfere
+        self._bonus_hint_msgs = {}
+        self.sfere_events = {}
+        self.ARCHIVE = _load_archive_for(self.gid)
+        self.BONUS = _load_bonus_for(self.gid)
+        cfg = _gread(SFERE_SETTINGS_KEY, self.gid)
+        self.SFERE_PRIORITY_ROLE_ID = cfg.get('priority_role_id') if isinstance(cfg, dict) else None
+        self.SFERE_KICK_ROLE_IDS = [int(x) for x in (cfg.get('kick_role_ids') or [])] if isinstance(cfg, dict) else []
+        # --- trajno stanje (ban, blacklist, pobjednici)
+        self._load_state()
+        self._state_last_saved = json.dumps(self.state_snapshot(), sort_keys=True, default=str)
+
+    # ---- postavke
+    def save_settings(self):
+        data = {k: getattr(self, k) for k in DEFAULT_SETTINGS}
+        _gwrite(SETTINGS_KEY, data, self.gid)
+
+    # ---- trajno stanje: ban lista, blacklist i zadnji pobjednici
+    def state_snapshot(self) -> dict:
+        return {
+            'ban_users': sorted(self.BAN_USERS), 'blacklist_users': sorted(self.BLACKLIST_USERS),
+            'last_winner_id': self.last_winner_id, 'winner_history': self.winner_history,
+            'rp_last_winner_id': self.rp_last_winner_id, 'rp_winner_history': self.rp_winner_history,
+            'biz_last_winner_id': self.biz_last_winner_id, 'biz_winner_history': self.biz_winner_history,
+            'inf_bot_online': self.inf_bot_online,
+        }
+
+    def _load_state(self):
+        saved = _gread(STATE_KEY, self.gid)
+        if not isinstance(saved, dict):
+            return
+        self.BAN_USERS.update(int(x) for x in saved.get('ban_users', []))
+        self.BLACKLIST_USERS.update(int(x) for x in saved.get('blacklist_users', []))
+        self.last_winner_id = saved.get('last_winner_id')
+        self.winner_history = list(saved.get('winner_history') or [])
+        self.rp_last_winner_id = saved.get('rp_last_winner_id')
+        self.rp_winner_history = list(saved.get('rp_winner_history') or [])
+        self.biz_last_winner_id = saved.get('biz_last_winner_id')
+        self.biz_winner_history = list(saved.get('biz_winner_history') or [])
+        if saved.get('inf_bot_online') in (True, False):
+            self.inf_bot_online = saved['inf_bot_online']
+
+
+def _gs(gid=None) -> GuildState:
+    """Stanje servera `gid` (zadano: server trenutne komande/gumba/schedulera)."""
+    gid = int((_cur_gid.get() if gid is None else gid) or 0)
+    st = _GUILD_STATES.get(gid)
+    if st is None:
+        st = GuildState(gid)
+        _GUILD_STATES[gid] = st
+    return st
+
+
+class _GuildProxy:
+    """`_G.CHANNEL_ID` = postavka trenutnog servera. Čitanje i pisanje idu u GuildState tog servera."""
+    __slots__ = ()
+
+    def __getattr__(self, name):
+        return getattr(_gs(), name)
+
+    def __setattr__(self, name, value):
+        setattr(_gs(), name, value)
+
+    def __delattr__(self, name):
+        delattr(_gs(), name)
+
+
+_G = _GuildProxy()
+
 
 def save_settings():
-    data = {
-        # INF
-        'CHANNEL_ID': CHANNEL_ID,
-        'MAX_SLOTS': MAX_SLOTS,
-        'START_MINUTE': START_MINUTE,
-        'DRAW_MINUTE': DRAW_MINUTE,
-        'END_MINUTE': END_MINUTE,
-        'PRIORITY_ROLE_ID': PRIORITY_ROLE_ID,
-        'VC_REMIND_MINUTE': VC_REMIND_MINUTE,
-        'MONITOR_VC_ID': MONITOR_VC_ID,
-        # RP
-        'RP_CHANNEL_ID': RP_CHANNEL_ID,
-        'RP_MAX_SLOTS': RP_MAX_SLOTS,
-        'RP_START_MINUTE': RP_START_MINUTE,
-        'RP_DRAW_MINUTE': RP_DRAW_MINUTE,
-        'RP_END_MINUTE': RP_END_MINUTE,
-        'RP_PRIORITY_ROLE_ID': RP_PRIORITY_ROLE_ID,
-        'RP_VC_REMIND_MINUTE': RP_VC_REMIND_MINUTE,
-        'RP_MONITOR_VC_ID': RP_MONITOR_VC_ID,
-        'RP_HOURS': RP_HOURS,
-        'RP_BLOCKS_INF': RP_BLOCKS_INF,
-        # BIZ
-        'BIZ_CHANNEL_ID': BIZ_CHANNEL_ID,
-        'BIZ_MAX_SLOTS': BIZ_MAX_SLOTS,
-        'BIZ_START_MINUTE': BIZ_START_MINUTE,
-        'BIZ_DRAW_MINUTE': BIZ_DRAW_MINUTE,
-        'BIZ_END_MINUTE': BIZ_END_MINUTE,
-        'BIZ_PRIORITY_ROLE_ID': BIZ_PRIORITY_ROLE_ID,
-        'BIZ_VC_REMIND_MINUTE': BIZ_VC_REMIND_MINUTE,
-        'BIZ_MONITOR_VC_ID': BIZ_MONITOR_VC_ID,
-        'BIZ_HOURS': BIZ_HOURS,
-    }
-    storage_write(SETTINGS_KEY, data)
+    _gs().save_settings()
 
-_s = load_settings()
-# INF settings
-CHANNEL_ID        = _s['CHANNEL_ID']
-MAX_SLOTS         = _s['MAX_SLOTS']
-START_MINUTE      = _s['START_MINUTE']
-DRAW_MINUTE       = _s['DRAW_MINUTE']
-END_MINUTE        = _s['END_MINUTE']
-PRIORITY_ROLE_ID  = _s['PRIORITY_ROLE_ID']
-VC_REMIND_MINUTE  = _s['VC_REMIND_MINUTE']
-MONITOR_VC_ID     = _s['MONITOR_VC_ID']
-# RP settings
-RP_CHANNEL_ID       = _s['RP_CHANNEL_ID']
-RP_MAX_SLOTS        = _s['RP_MAX_SLOTS']
-RP_START_MINUTE     = _s['RP_START_MINUTE']
-RP_DRAW_MINUTE      = _s['RP_DRAW_MINUTE']
-RP_END_MINUTE       = _s['RP_END_MINUTE']
-RP_PRIORITY_ROLE_ID = _s['RP_PRIORITY_ROLE_ID']
-RP_VC_REMIND_MINUTE = _s['RP_VC_REMIND_MINUTE']
-RP_MONITOR_VC_ID    = _s['RP_MONITOR_VC_ID']
-RP_HOURS            = _s['RP_HOURS']
-RP_BLOCKS_INF       = _s['RP_BLOCKS_INF']
-# BIZ settings
-BIZ_CHANNEL_ID       = _s['BIZ_CHANNEL_ID']
-BIZ_MAX_SLOTS        = _s['BIZ_MAX_SLOTS']
-BIZ_START_MINUTE     = _s['BIZ_START_MINUTE']
-BIZ_DRAW_MINUTE      = _s['BIZ_DRAW_MINUTE']
-BIZ_END_MINUTE       = _s['BIZ_END_MINUTE']
-BIZ_PRIORITY_ROLE_ID = _s['BIZ_PRIORITY_ROLE_ID']
-BIZ_VC_REMIND_MINUTE = _s['BIZ_VC_REMIND_MINUTE']
-BIZ_MONITOR_VC_ID    = _s['BIZ_MONITOR_VC_ID']
-BIZ_HOURS            = _s['BIZ_HOURS']
-
-BLACKLIST_USERS = set()
-BAN_USERS = set()
 
 # Timezone (Croatia = Europe/Zagreb)
 TIMEZONE = pytz.timezone('Europe/Zagreb')
@@ -316,90 +380,138 @@ class NHEmbed(discord.Embed):
         return super().set_footer(text=text, icon_url=icon_url or LOGO_URL)
 
 # ==========================================
-# INTERNAL STATE — INF
+# POKRETANJE KODA U KONTEKSTU SERVERA + SELIDBA STARIH PODATAKA
 # ==========================================
-last_winner_id = None
-winner_history = []
-current_participants = []
-participant_names = {}
-event_active = False
-join_button_locked = False
-current_event_message = None
-inf_bot_online = None
+async def _run_in_guild(gid, fn, *args):
+    """Izvrši `fn(*args)` tako da se `_G.*` odnosi na server `gid`."""
+    token = _cur_gid.set(int(gid))
+    try:
+        return await fn(*args)
+    finally:
+        try:
+            _cur_gid.reset(token)
+        except Exception:
+            pass
 
-# ==========================================
-# INTERNAL STATE — RP
-# ==========================================
-rp_last_winner_id = None
-rp_winner_history = []
-rp_current_participants = []
-rp_participant_names = {}
-rp_event_active = False
-rp_join_button_locked = False
-rp_current_event_message = None
 
-# ==========================================
-# INTERNAL STATE — BIZ
-# ==========================================
-biz_last_winner_id = None
-biz_winner_history = []
-biz_current_participants = []
-biz_participant_names = {}
-biz_event_active = False
-biz_join_button_locked = False
-biz_current_event_message = None
+async def _for_each_guild(fn):
+    """Pokreni `fn()` zasebno za svaki server (paralelno, greška jednog servera ne ruši ostale)."""
+    async def _one(g):
+        try:
+            await _run_in_guild(g.id, fn)
+        except Exception as e:
+            print(f"❌ {getattr(fn, '__name__', fn)} ({g.name}): {e}")
+    guilds = list(bot.guilds)
+    if guilds:
+        await asyncio.gather(*(_one(g) for g in guilds))
 
-# ==========================================
-# TRAJNO STANJE: ban lista, blacklist i zadnji pobjednici (state.json)
-# Postavke eventa već se spremaju u settings.json; ovo je ostatak što se prije gubio pri restartu.
-# ==========================================
-STATE_KEY = 'state.json'
 
-def _state_snapshot() -> dict:
-    return {
-        'ban_users': sorted(BAN_USERS), 'blacklist_users': sorted(BLACKLIST_USERS),
-        'last_winner_id': last_winner_id, 'winner_history': winner_history,
-        'rp_last_winner_id': rp_last_winner_id, 'rp_winner_history': rp_winner_history,
-        'biz_last_winner_id': biz_last_winner_id, 'biz_winner_history': biz_winner_history,
-        'inf_bot_online': inf_bot_online,
-    }
+_legacy_migration_done = False
+_LEGACY_BASES = ['settings.json', 'state.json', 'archive.json', 'bonus.json', 'sfere.json', 'sfere_settings.json']
 
-def _load_state():
-    global last_winner_id, winner_history, rp_last_winner_id, rp_winner_history, biz_last_winner_id, biz_winner_history, inf_bot_online
-    saved = storage_read(STATE_KEY)
-    if not isinstance(saved, dict):
+
+def _legacy_owner_guild_id():
+    """Kojem serveru pripadaju stari (zajednički) podaci? Env LEGACY_GUILD_ID, inače po kanalima/rolama iz starih postavki."""
+    env = os.environ.get('LEGACY_GUILD_ID', '').strip()
+    if env.isdigit() and bot.get_guild(int(env)):
+        return int(env)
+    s = storage_read('settings.json')
+    s = s if isinstance(s, dict) else {}
+    b = storage_read('bonus.json')
+    b = b if isinstance(b, dict) else {}
+    sf = storage_read('sfere.json')
+    sf = sf if isinstance(sf, dict) else {}
+    chan_ids = [s.get(k) for k in ('CHANNEL_ID', 'RP_CHANNEL_ID', 'BIZ_CHANNEL_ID',
+                                   'MONITOR_VC_ID', 'RP_MONITOR_VC_ID', 'BIZ_MONITOR_VC_ID')]
+    chan_ids.append(b.get('channel_id'))
+    chan_ids += [ev.get('channel_id') for ev in (sf.get('events') or []) if isinstance(ev, dict)]
+    for cid in chan_ids:
+        try:
+            ch = bot.get_channel(int(cid)) if cid else None
+        except (TypeError, ValueError):
+            ch = None
+        if ch is not None and getattr(ch, 'guild', None) is not None:
+            return ch.guild.id
+    role_ids = [s.get(k) for k in ('PRIORITY_ROLE_ID', 'RP_PRIORITY_ROLE_ID', 'BIZ_PRIORITY_ROLE_ID')]
+    role_ids += [x for x in (b.get('role_ids') or [])]
+    for rid in role_ids:
+        try:
+            rid = int(rid) if rid else 0
+        except (TypeError, ValueError):
+            continue
+        if rid:
+            for g in bot.guilds:
+                if g.get_role(rid) is not None:
+                    return g.id
+    if len(bot.guilds) == 1:
+        return bot.guilds[0].id
+    return None
+
+
+def _migrate_legacy_storage():
+    """Jednokratno: stari zajednički zapisi (settings.json, state.json, ...) prebacuju se serveru kojem pripadaju.
+    Stari zapisi ostaju netaknuti kao sigurnosna kopija."""
+    global _legacy_migration_done
+    if _legacy_migration_done:
         return
-    BAN_USERS.update(int(x) for x in saved.get('ban_users', []))
-    BLACKLIST_USERS.update(int(x) for x in saved.get('blacklist_users', []))
-    last_winner_id = saved.get('last_winner_id')
-    winner_history = list(saved.get('winner_history') or [])
-    rp_last_winner_id = saved.get('rp_last_winner_id')
-    rp_winner_history = list(saved.get('rp_winner_history') or [])
-    biz_last_winner_id = saved.get('biz_last_winner_id')
-    biz_winner_history = list(saved.get('biz_winner_history') or [])
-    if saved.get('inf_bot_online') in (True, False):
-        inf_bot_online = saved['inf_bot_online']
+    try:
+        if storage_read(LEGACY_MIGRATION_MARKER) is not None:
+            _legacy_migration_done = True
+            return
+        if not any(storage_read(base) is not None for base in _LEGACY_BASES):
+            storage_write(LEGACY_MIGRATION_MARKER, {'guild': None, 'note': 'nema starih podataka'})
+            _legacy_migration_done = True
+            return
+        gid = _legacy_owner_guild_id()
+        if gid is None:
+            print("⚠️ Selidba starih podataka: ne mogu odrediti kojem serveru pripadaju. "
+                  "Postavi env LEGACY_GUILD_ID na ID servera na kojem je bot dosad radio i restartaj bota.")
+            return
+        for base in _LEGACY_BASES:
+            data = storage_read(base)
+            if data is not None and storage_read(_gkey(gid, base)) is None:
+                storage_write(_gkey(gid, base), data)
+        storage_write(LEGACY_MIGRATION_MARKER, {'guild': gid})
+        _GUILD_STATES.pop(gid, None)
+        _legacy_migration_done = True
+        g = bot.get_guild(gid)
+        print(f"♻️ Stari podaci preneseni na server {g.name if g else gid} ({gid}). Ostali serveri kreću s praznim postavkama.")
+    except Exception as e:
+        print(f"⚠️ Selidba starih podataka nije uspjela: {e}")
 
-_load_state()
-_state_last_saved = json.dumps(_state_snapshot(), sort_keys=True, default=str)
 
 @tasks.loop(seconds=15)
 async def state_autosave():
-    """Svakih 15 s provjeri je li se ban/blacklist/pobjednici promijenio i spremi ako jest."""
-    global _state_last_saved
-    try:
-        snap = _state_snapshot()
-        text = json.dumps(snap, sort_keys=True, default=str)
-        if text != _state_last_saved and storage_write(STATE_KEY, snap):
-            _state_last_saved = text
-    except Exception as e:
-        print(f"⚠️ state autosave: {e}")
+    """Svakih 15 s provjeri je li se ban/blacklist/pobjednici nekog servera promijenio i spremi ako jest."""
+    for gid, st in list(_GUILD_STATES.items()):
+        if not gid:
+            continue
+        try:
+            snap = st.state_snapshot()
+            text = json.dumps(snap, sort_keys=True, default=str)
+            if text != st._state_last_saved and storage_write(_gkey(gid, STATE_KEY), snap):
+                st._state_last_saved = text
+        except Exception as e:
+            print(f"⚠️ state autosave ({gid}): {e}")
 
 intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
 intents.voice_states = True
 bot = commands.Bot(command_prefix='!', intents=intents, help_command=None)
+
+# Svaka interakcija (slash komanda, gumb, select, modal, autocomplete) postavlja "trenutni server",
+# pa `_G.*` u njezinom handleru uvijek znači postavke servera u kojem je pokrenuta.
+_orig_interaction_init = discord.Interaction.__init__
+
+def _interaction_init_with_guild(self, *args, **kwargs):
+    _orig_interaction_init(self, *args, **kwargs)
+    try:
+        _cur_gid.set(int(getattr(self, 'guild_id', None) or 0))
+    except Exception:
+        pass
+
+discord.Interaction.__init__ = _interaction_init_with_guild
 
 # ==========================================
 # HELPERS
@@ -423,18 +535,17 @@ async def _get_channel(channel_id: int):
     return ch
 
 INF_DELETE_AFTER_MIN = 10   # poruke INF liste brišu se ovoliko minuta NAKON kraja
-inf_event_msg_ids = []      # id-evi poruka trenutne INF liste (za brisanje)
 
 async def _inf_send(channel, *args, **kwargs):
     """Pošalje poruku i zapamti je da se obriše 10 min nakon kraja INF liste."""
     msg = await channel.send(*args, **kwargs)
-    inf_event_msg_ids.append(msg.id)
+    _G.inf_event_msg_ids.append(msg.id)
     return msg
 
 def _inf_schedule_cleanup(channel_id):
     """Zakazuje brisanje svih poruka ove INF liste za INF_DELETE_AFTER_MIN minuta."""
-    ids = list(inf_event_msg_ids)
-    inf_event_msg_ids.clear()
+    ids = list(_G.inf_event_msg_ids)
+    _G.inf_event_msg_ids.clear()
     if not ids:
         return
     async def _run():
@@ -452,18 +563,18 @@ def _inf_schedule_cleanup(channel_id):
 
 async def _disable_event_message():
     """Disable the join/leave buttons on the current event message."""
-    global current_event_message
-    if current_event_message:
+    pass  # (postavke i stanje su sada po serveru: _G)
+    if _G.current_event_message:
         try:
             disabled_view = discord.ui.View()
             btn_join = discord.ui.Button(label="Udi na listu", style=discord.ButtonStyle.success, disabled=True)
             btn_leave = discord.ui.Button(label="Izađi s liste", style=discord.ButtonStyle.danger, disabled=True)
             disabled_view.add_item(btn_join)
             disabled_view.add_item(btn_leave)
-            await current_event_message.edit(view=disabled_view)
+            await _G.current_event_message.edit(view=disabled_view)
         except Exception as e:
             print(f"⚠️ _disable_event_message: {e}")
-        current_event_message = None
+        _G.current_event_message = None
 
 # ==========================================
 # UI: BUTTON + EMBED
@@ -535,23 +646,23 @@ _VC_LEGEND = "🟢 u VC-u · 🔴 nije · ⭐ priority"
 _PRIO_LEGEND = "⭐ priority"
 
 def build_embed():
-    channel = bot.get_channel(CHANNEL_ID)
+    channel = bot.get_channel(_G.CHANNEL_ID)
     guild = channel.guild if channel else None
     vc_ids = set()
-    if MONITOR_VC_ID and guild:
-        vc_channel = guild.get_channel(MONITOR_VC_ID)
+    if _G.MONITOR_VC_ID and guild:
+        vc_channel = guild.get_channel(_G.MONITOR_VC_ID)
         if vc_channel and isinstance(vc_channel, discord.VoiceChannel):
             vc_ids = {m.id for m in vc_channel.members[:40]}
-    lines = _nh_lines(current_participants, participant_names, guild, MAX_SLOTS,
-                      PRIORITY_ROLE_ID, vc_ids, MONITOR_VC_ID)
-    info = [("Vrijeme", f":{str(START_MINUTE).zfill(2)} → :{str(END_MINUTE).zfill(2)}\nizvlačenje :{str(DRAW_MINUTE).zfill(2)}")]
+    lines = _nh_lines(_G.current_participants, _G.participant_names, guild, _G.MAX_SLOTS,
+                      _G.PRIORITY_ROLE_ID, vc_ids, _G.MONITOR_VC_ID)
+    info = [("Vrijeme", f":{str(_G.START_MINUTE).zfill(2)} → :{str(_G.END_MINUTE).zfill(2)}\nizvlačenje :{str(_G.DRAW_MINUTE).zfill(2)}")]
     return build_nh_list_embed(
         title="NIGHTHAWK — INF Lista",
-        subtitle=f"Prvih **{MAX_SLOTS}** ulazi na listu — nasumični pobjednik vozi **Ammo Car**.",
-        lines=lines, count=len(current_participants), max_slots=MAX_SLOTS,
-        locked=join_button_locked, info=info,
+        subtitle=f"Prvih **{_G.MAX_SLOTS}** ulazi na listu — nasumični pobjednik vozi **Ammo Car**.",
+        lines=lines, count=len(_G.current_participants), max_slots=_G.MAX_SLOTS,
+        locked=_G.join_button_locked, info=info,
         footer="Klikni gumb ispod i uđi na listu",
-        legend=_VC_LEGEND if MONITOR_VC_ID else _PRIO_LEGEND)
+        legend=_VC_LEGEND if _G.MONITOR_VC_ID else _PRIO_LEGEND)
 
 
 # ==========================================
@@ -564,35 +675,35 @@ class SetupModal(discord.ui.Modal, title="⚙️ Nighthawk — INF Konfiguracija
         self.kanal_id = discord.ui.TextInput(
             label="Kanal ID (desni klik na kanal → Kopiraj ID)",
             placeholder="npr. 123456789012345678",
-            default=str(CHANNEL_ID) if CHANNEL_ID != 0 else "",
+            default=str(_G.CHANNEL_ID) if _G.CHANNEL_ID != 0 else "",
             required=False,
             max_length=25,
         )
         self.vremena = discord.ui.TextInput(
             label="Start i kraj (dvije minute, razmak između)",
             placeholder="npr. 25 40",
-            default=f"{START_MINUTE} {END_MINUTE}",
+            default=f"{_G.START_MINUTE} {_G.END_MINUTE}",
             required=False,
             max_length=10,
         )
         self.izvlacenje = discord.ui.TextInput(
             label="Izvlačenje (minuta između starta i kraja)",
             placeholder="npr. 35",
-            default=str(DRAW_MINUTE),
+            default=str(_G.DRAW_MINUTE),
             required=False,
             max_length=3,
         )
         self.slotovi = discord.ui.TextInput(
             label="Max slotova (1–100)",
             placeholder="npr. 10",
-            default=str(MAX_SLOTS),
+            default=str(_G.MAX_SLOTS),
             required=False,
             max_length=3,
         )
         self.vc_remind = discord.ui.TextInput(
             label="VC podsjetnik (minuta) — prazno = isključeno",
             placeholder="npr. 32 — ili ostavi prazno za isključiti",
-            default=str(VC_REMIND_MINUTE) if VC_REMIND_MINUTE is not None else "",
+            default=str(_G.VC_REMIND_MINUTE) if _G.VC_REMIND_MINUTE is not None else "",
             required=False,
             max_length=3,
         )
@@ -603,7 +714,7 @@ class SetupModal(discord.ui.Modal, title="⚙️ Nighthawk — INF Konfiguracija
         self.add_item(self.vc_remind)
 
     async def on_submit(self, interaction: discord.Interaction):
-        global CHANNEL_ID, START_MINUTE, END_MINUTE, DRAW_MINUTE, MAX_SLOTS, VC_REMIND_MINUTE
+        pass  # (postavke i stanje su sada po serveru: _G)
 
         guild = bot.get_guild(self.guild_id)
         errors = []
@@ -634,15 +745,15 @@ class SetupModal(discord.ui.Modal, title="⚙️ Nighthawk — INF Konfiguracija
                         errors.append("❌ Vremena: minute moraju biti 0–59.")
                     elif s == e:
                         errors.append("❌ Vremena: start i kraj ne mogu biti isti.")
-                    elif event_active:
+                    elif _G.event_active:
                         errors.append("⚠️ Vremena: ne možeš mijenjati dok event traje (`/inf_force_end` prvo).")
                     else:
                         new_start, new_end = s, e
                 except ValueError:
                     errors.append("❌ Vremena: upiši dva broja (npr. `25 40`).")
 
-        eff_start = new_start if new_start is not None else START_MINUTE
-        eff_end   = new_end   if new_end   is not None else END_MINUTE
+        eff_start = new_start if new_start is not None else _G.START_MINUTE
+        eff_end   = new_end   if new_end   is not None else _G.END_MINUTE
 
         new_draw = None
         raw_dr = self.izvlacenje.value.strip()
@@ -659,7 +770,7 @@ class SetupModal(discord.ui.Modal, title="⚙️ Nighthawk — INF Konfiguracija
                         valid_draw = d > eff_start or d < eff_end
                     if not valid_draw:
                         errors.append(f"❌ Izvlačenje mora biti između :{str(eff_start).zfill(2)} i :{str(eff_end).zfill(2)}.")
-                    elif event_active:
+                    elif _G.event_active:
                         errors.append("⚠️ Izvlačenje: ne možeš mijenjati dok event traje.")
                     else:
                         new_draw = d
@@ -673,7 +784,7 @@ class SetupModal(discord.ui.Modal, title="⚙️ Nighthawk — INF Konfiguracija
                 sl = int(raw_sl)
                 if not (1 <= sl <= 100):
                     errors.append("❌ Slotovi: broj mora biti 1–100.")
-                elif event_active:
+                elif _G.event_active:
                     errors.append("⚠️ Slotovi: ne možeš mijenjati dok event traje.")
                 else:
                     new_slots = sl
@@ -704,27 +815,27 @@ class SetupModal(discord.ui.Modal, title="⚙️ Nighthawk — INF Konfiguracija
         applied = []
 
         if new_channel_id is not None:
-            CHANNEL_ID = new_channel_id
-            applied.append(f"📡 Kanal: <#{CHANNEL_ID}>")
+            _G.CHANNEL_ID = new_channel_id
+            applied.append(f"📡 Kanal: <#{_G.CHANNEL_ID}>")
 
         if new_start is not None:
-            START_MINUTE, END_MINUTE = new_start, new_end
+            _G.START_MINUTE, _G.END_MINUTE = new_start, new_end
             applied.append(f"⏰ Start/kraj: :{str(new_start).zfill(2)} → :{str(new_end).zfill(2)}")
 
         if new_draw is not None:
-            DRAW_MINUTE = new_draw
+            _G.DRAW_MINUTE = new_draw
             applied.append(f"🎲 Izvlačenje: :{str(new_draw).zfill(2)}")
 
         if new_slots is not None:
-            MAX_SLOTS = new_slots
+            _G.MAX_SLOTS = new_slots
             applied.append(f"👥 Max slotova: {new_slots}")
 
         if new_vc != -1:
-            if new_vc is None and VC_REMIND_MINUTE is not None:
-                VC_REMIND_MINUTE = None
+            if new_vc is None and _G.VC_REMIND_MINUTE is not None:
+                _G.VC_REMIND_MINUTE = None
                 applied.append("🎙️ VC podsjetnik: isključen")
             elif new_vc is not None:
-                VC_REMIND_MINUTE = new_vc
+                _G.VC_REMIND_MINUTE = new_vc
                 applied.append(f"🎙️ VC podsjetnik: :{str(new_vc).zfill(2)}")
 
         if applied:
@@ -743,18 +854,18 @@ class MonitorVCModal(discord.ui.Modal, title="🎙️ VC Lampice — Praćeni Ka
         self.vc_id = discord.ui.TextInput(
             label="Voice kanal ID — prazno = isključi lampice",
             placeholder="Desni klik na voice kanal → Kopiraj ID — prazno za isključiti",
-            default=str(MONITOR_VC_ID) if MONITOR_VC_ID else "",
+            default=str(_G.MONITOR_VC_ID) if _G.MONITOR_VC_ID else "",
             required=False,
             max_length=25,
         )
         self.add_item(self.vc_id)
 
     async def on_submit(self, interaction: discord.Interaction):
-        global MONITOR_VC_ID
+        pass  # (postavke i stanje su sada po serveru: _G)
         guild = bot.get_guild(self.guild_id)
         raw = self.vc_id.value.strip()
         if not raw:
-            MONITOR_VC_ID = None
+            _G.MONITOR_VC_ID = None
             save_settings()
             await interaction.response.send_message("✅ VC lampice isključene.", ephemeral=True)
             return
@@ -768,7 +879,7 @@ class MonitorVCModal(discord.ui.Modal, title="🎙️ VC Lampice — Praćeni Ka
                     ephemeral=True,
                 )
                 return
-            MONITOR_VC_ID = vid
+            _G.MONITOR_VC_ID = vid
             save_settings()
             await interaction.response.send_message(
                 f"✅ VC lampice postavljene na: **{vc.name}**\n🟢 = u kanalu  🔴 = nije u kanalu",
@@ -787,18 +898,18 @@ class PriorityRoleModal(discord.ui.Modal, title="⭐ Priority Rola"):
         self.role_id = discord.ui.TextInput(
             label="ID priority role — prazno = ukloni",
             placeholder="Desni klik na rolu → Kopiraj ID — prazno za ukloniti",
-            default=str(PRIORITY_ROLE_ID) if PRIORITY_ROLE_ID else "",
+            default=str(_G.PRIORITY_ROLE_ID) if _G.PRIORITY_ROLE_ID else "",
             required=False,
             max_length=25,
         )
         self.add_item(self.role_id)
 
     async def on_submit(self, interaction: discord.Interaction):
-        global PRIORITY_ROLE_ID
+        pass  # (postavke i stanje su sada po serveru: _G)
         guild = bot.get_guild(self.guild_id)
         raw = self.role_id.value.strip()
         if not raw:
-            PRIORITY_ROLE_ID = None
+            _G.PRIORITY_ROLE_ID = None
             save_settings()
             await interaction.response.send_message("✅ Priority rola uklonjena.", ephemeral=True)
             return
@@ -812,7 +923,7 @@ class PriorityRoleModal(discord.ui.Modal, title="⭐ Priority Rola"):
                     ephemeral=True,
                 )
                 return
-            PRIORITY_ROLE_ID = rid
+            _G.PRIORITY_ROLE_ID = rid
             save_settings()
             await interaction.response.send_message(
                 f"✅ Priority rola postavljena: **{role.name}**", ephemeral=True
@@ -861,18 +972,18 @@ class SetupView(discord.ui.View):
         ]
     )
     async def inf_status_select(self, interaction: discord.Interaction, select: discord.ui.Select):
-        global inf_bot_online
+        pass  # (postavke i stanje su sada po serveru: _G)
         if not self._check_author(interaction):
             await interaction.response.send_message("❌ Samo osoba koja je pokrenula /inf_setup može koristiti ovu formu.", ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True)
-        channel = await _get_channel(CHANNEL_ID) or interaction.channel
+        channel = await _get_channel(_G.CHANNEL_ID) or interaction.channel
         if select.values[0] == "on":
-            inf_bot_online = True
+            _G.inf_bot_online = True
             await channel.send("INF bot uključen budite spremni.")
             await interaction.followup.send("✅ Poruka poslana u kanal.", ephemeral=True)
         else:
-            inf_bot_online = False
+            _G.inf_bot_online = False
             await channel.send("Nažalost izgubili smo neformalnu bot neradi dok ne dobijemo neformalnu nazad")
             await interaction.followup.send("✅ Poruka poslana u kanal.", ephemeral=True)
 
@@ -883,36 +994,36 @@ class JoinButtonView(discord.ui.View):
 
     @discord.ui.button(label="Udi na listu", style=discord.ButtonStyle.success, custom_id="ammo_join")
     async def join_callback(self, interaction: discord.Interaction, button: discord.ui.Button):
-        global current_participants, join_button_locked
+        pass  # (postavke i stanje su sada po serveru: _G)
 
         try:
-            if not event_active:
-                await interaction.response.send_message(f"❌ Event nije aktivan! Sljedeći kreće u :{str(START_MINUTE).zfill(2)}.", ephemeral=True)
+            if not _G.event_active:
+                await interaction.response.send_message(f"❌ Event nije aktivan! Sljedeći kreće u :{str(_G.START_MINUTE).zfill(2)}.", ephemeral=True)
                 return
 
-            if join_button_locked:
+            if _G.join_button_locked:
                 await interaction.response.send_message("🔒 Lista je zaključana!", ephemeral=True)
                 return
 
-            if interaction.user.id in BAN_USERS:
+            if interaction.user.id in _G.BAN_USERS:
                 await interaction.response.send_message("🚫 Baniran/a si i ne možeš ući na listu.", ephemeral=True)
                 return
 
-            if interaction.user.id in current_participants:
+            if interaction.user.id in _G.current_participants:
                 await interaction.response.send_message("⚠️ Već si na listi!", ephemeral=True)
                 return
 
             guild = interaction.guild
             member = guild.get_member(interaction.user.id) if guild else None
             nick = member.display_name if member else interaction.user.display_name
-            has_priority = bool(PRIORITY_ROLE_ID and member and any(r.id == PRIORITY_ROLE_ID for r in member.roles))
+            has_priority = bool(_G.PRIORITY_ROLE_ID and member and any(r.id == _G.PRIORITY_ROLE_ID for r in member.roles))
 
-            if len(current_participants) >= MAX_SLOTS:
+            if len(_G.current_participants) >= _G.MAX_SLOTS:
                 if has_priority:
                     bumped_uid = None
-                    for uid in reversed(current_participants):
+                    for uid in reversed(_G.current_participants):
                         m = guild.get_member(uid) if guild else None
-                        if not m or not any(r.id == PRIORITY_ROLE_ID for r in m.roles):
+                        if not m or not any(r.id == _G.PRIORITY_ROLE_ID for r in m.roles):
                             bumped_uid = uid
                             break
 
@@ -920,24 +1031,24 @@ class JoinButtonView(discord.ui.View):
                         await interaction.response.send_message("❌ Lista je puna i svi imaju priority rol. Nema mjesta.", ephemeral=True)
                         return
 
-                    current_participants.remove(bumped_uid)
-                    current_participants.append(interaction.user.id)
-                    participant_names[interaction.user.id] = nick
+                    _G.current_participants.remove(bumped_uid)
+                    _G.current_participants.append(interaction.user.id)
+                    _G.participant_names[interaction.user.id] = nick
                     bumped_member = guild.get_member(bumped_uid) if guild else None
-                    bumped_name = bumped_member.display_name if bumped_member else participant_names.get(bumped_uid, f"<@{bumped_uid}>")
+                    bumped_name = bumped_member.display_name if bumped_member else _G.participant_names.get(bumped_uid, f"<@{bumped_uid}>")
                     await interaction.response.send_message(f"⭐ Ušao/la priority rolom! **{bumped_name}** je izbačen/a.", ephemeral=True)
                     await update_message()
-                    ch = bot.get_channel(CHANNEL_ID)
+                    ch = bot.get_channel(_G.CHANNEL_ID)
                     if ch:
                         await _inf_send(ch, f"⭐ **{nick}** je ušao/la priority rolom i izbacio/la **{bumped_name}** s liste!")
                 else:
-                    await interaction.response.send_message(f"❌ Lista je puna ({MAX_SLOTS}/{MAX_SLOTS}). Pričekaj do :{str(END_MINUTE).zfill(2)}, možda neko izađe!", ephemeral=True)
+                    await interaction.response.send_message(f"❌ Lista je puna ({_G.MAX_SLOTS}/{_G.MAX_SLOTS}). Pričekaj do :{str(_G.END_MINUTE).zfill(2)}, možda neko izađe!", ephemeral=True)
                 return
 
-            current_participants.append(interaction.user.id)
-            participant_names[interaction.user.id] = nick
+            _G.current_participants.append(interaction.user.id)
+            _G.participant_names[interaction.user.id] = nick
             prefix = "⭐ " if has_priority else ""
-            await interaction.response.send_message(f"✅ **{prefix}{nick}** na listi! ({len(current_participants)}/{MAX_SLOTS})", ephemeral=True)
+            await interaction.response.send_message(f"✅ **{prefix}{nick}** na listi! ({len(_G.current_participants)}/{_G.MAX_SLOTS})", ephemeral=True)
             await update_message()
 
         except Exception as e:
@@ -949,22 +1060,22 @@ class JoinButtonView(discord.ui.View):
 
     @discord.ui.button(label="Izađi s liste", style=discord.ButtonStyle.danger, custom_id="ammo_leave")
     async def leave_callback(self, interaction: discord.Interaction, button: discord.ui.Button):
-        global current_participants, join_button_locked
+        pass  # (postavke i stanje su sada po serveru: _G)
 
         try:
-            if not event_active:
+            if not _G.event_active:
                 await interaction.response.send_message("❌ Nema aktivnog eventa.", ephemeral=True)
                 return
 
-            if join_button_locked:
+            if _G.join_button_locked:
                 await interaction.response.send_message("🔒 Lista je zaključana, ne možeš izaći.", ephemeral=True)
                 return
 
-            if interaction.user.id not in current_participants:
+            if interaction.user.id not in _G.current_participants:
                 await interaction.response.send_message("⚠️ Nisi na listi!", ephemeral=True)
                 return
 
-            current_participants.remove(interaction.user.id)
+            _G.current_participants.remove(interaction.user.id)
             guild = interaction.guild
             member = guild.get_member(interaction.user.id) if guild else None
             nick = member.display_name if member else interaction.user.display_name
@@ -980,20 +1091,20 @@ class JoinButtonView(discord.ui.View):
 
 
 async def update_message():
-    if current_event_message:
+    if _G.current_event_message:
         embed = build_embed()
         view = JoinButtonView()
-        await current_event_message.edit(embed=embed, view=view)
+        await _G.current_event_message.edit(embed=embed, view=view)
 
 
 async def send_vc_reminders():
     """DM every current participant reminding them to join the INF VC."""
-    if not current_participants:
+    if not _G.current_participants:
         return 0, 0
-    deadline = str(DRAW_MINUTE).zfill(2)
+    deadline = str(_G.DRAW_MINUTE).zfill(2)
     sent = 0
     failed = 0
-    for uid in list(current_participants):
+    for uid in list(_G.current_participants):
         user = bot.get_user(uid)
         if user is None:
             try:
@@ -1017,78 +1128,81 @@ async def send_vc_reminders():
 # ==========================================
 # SCHEDULER: RUNS EVERY MINUTE
 # ==========================================
-@tasks.loop(seconds=1)
-async def vc_status_refresh():
+async def _vc_status_refresh_once():
     """Refresh the embed every second while event is active so VC lampice stay current."""
-    if event_active and MONITOR_VC_ID and current_event_message:
+    if _G.event_active and _G.MONITOR_VC_ID and _G.current_event_message:
         await update_message()
 
 
-@tasks.loop(minutes=1)
-async def event_scheduler():
-    global event_active, join_button_locked, current_participants, current_event_message
+@tasks.loop(seconds=1)
+async def vc_status_refresh():
+    await _for_each_guild(_vc_status_refresh_once)
+
+
+async def _event_scheduler_once():
+    pass  # (postavke i stanje su sada po serveru: _G)
     try:
         now = datetime.now(TIMEZONE)
         minute = now.minute
 
-        if CHANNEL_ID == 0:
+        if _G.CHANNEL_ID == 0:
             return
 
         # RP blokira INF: preskoči ovaj sat ako je RP_BLOCKS_INF uključen i ovaj sat je RP sat
-        if RP_BLOCKS_INF and now.hour in RP_HOURS:
+        if _G.RP_BLOCKS_INF and now.hour in _G.RP_HOURS:
             return
 
         # REMINDER 5 MINUTES BEFORE START
-        reminder_minute = (START_MINUTE - 5) % 60
-        if minute == reminder_minute and not event_active:
-            channel = await _get_channel(CHANNEL_ID)
+        reminder_minute = (_G.START_MINUTE - 5) % 60
+        if minute == reminder_minute and not _G.event_active:
+            channel = await _get_channel(_G.CHANNEL_ID)
             if channel:
                 await _inf_send(channel, "⏳ **INF - lista pocinje za 5 minuta.**")
 
         # START AT CONFIGURED MINUTE
-        if minute == START_MINUTE and not event_active:
-            event_active = True
-            join_button_locked = False
-            _archive_event('inf', current_participants, participant_names)
-            current_participants = []
-            participant_names.clear()
+        if minute == _G.START_MINUTE and not _G.event_active:
+            _G.event_active = True
+            _G.join_button_locked = False
+            _archive_event('inf', _G.current_participants, _G.participant_names)
+            _G.current_participants = []
+            _G.participant_names.clear()
 
-            channel = await _get_channel(CHANNEL_ID)
+            channel = await _get_channel(_G.CHANNEL_ID)
             if not channel:
-                print(f"❌ INF Channel {CHANNEL_ID} not found! Check ID and bot permissions.")
-                event_active = False
+                print(f"❌ INF Channel {_G.CHANNEL_ID} not found! Check ID and bot permissions.")
+                _G.event_active = False
                 return
 
             embed = build_embed()
             view = JoinButtonView()
             msg = await _inf_send(channel, embed=embed, view=view)
-            current_event_message = msg
+            _G.current_event_message = msg
             await _inf_send(channel, "@everyone 🚨 INF lista je pocela! Prvih 10 ulazi, bira se ko vozi AMMO CAR! 🚛")
             print(f"✅ INF Event started at {now.strftime('%H:%M')}")
 
         # VC REMINDER AT CONFIGURED MINUTE
-        if VC_REMIND_MINUTE is not None and minute == VC_REMIND_MINUTE and event_active:
+        if _G.VC_REMIND_MINUTE is not None and minute == _G.VC_REMIND_MINUTE and _G.event_active:
             await send_vc_reminders()
 
         # DRAW AT DRAW_MINUTE
-        if minute == DRAW_MINUTE and event_active:
-            channel = await _get_channel(CHANNEL_ID)
+        if minute == _G.DRAW_MINUTE and _G.event_active:
+            channel = await _get_channel(_G.CHANNEL_ID)
 
             if not channel:
-                print(f"❌ INF Channel {CHANNEL_ID} not found during draw!")
-            elif len(current_participants) == 0:
+                print(f"❌ INF Channel {_G.CHANNEL_ID} not found during draw!")
+            elif len(_G.current_participants) == 0:
                 await _inf_send(channel, "😢 **Nitko nije na listi. Ajmo se aktivirat malo.**")
             else:
-                eligible = [uid for uid in current_participants if uid not in BLACKLIST_USERS]
+                eligible = [uid for uid in _G.current_participants if uid not in _G.BLACKLIST_USERS]
                 if not eligible:
                     await _inf_send(channel, "⚠️ **Nitko od prijavljenih nije prihvatljiv za izvlačenje.** Svi sudionici su na blacklisti.")
                 else:
-                    global last_winner_id
+                    pass  # (postavke i stanje su sada po serveru: _G)
                     winner_id = random.choice(eligible)
-                    last_winner_id = winner_id
-                    winner_history.append({"id": winner_id, "time": datetime.now(TIMEZONE).strftime("%d.%m. %H:%M")})
-                    if len(winner_history) > 5:
-                        winner_history.pop(0)
+                    _G.last_winner_id = winner_id
+                    _G.winner_history.append({"id": winner_id, "time": datetime.now(TIMEZONE).strftime("%d.%m. %H:%M")})
+                    if len(_G.winner_history) > 5:
+                        _G.winner_history.pop(0)
                     winner = bot.get_user(winner_id)
                     winner_mention = winner.mention if winner else f"<@{winner_id}>"
                     await _inf_send(channel, f"🚗💨 **Ammo car vozi {winner_mention}!** 🚗💨")
@@ -1096,38 +1210,43 @@ async def event_scheduler():
             print(f"🎲 INF Draw done at {now.strftime('%H:%M')}")
 
         # LOCK & CLOSE EVENT AT END_MINUTE
-        if minute == END_MINUTE and event_active:
-            join_button_locked = True
+        if minute == _G.END_MINUTE and _G.event_active:
+            _G.join_button_locked = True
             await update_message()
 
-            channel = await _get_channel(CHANNEL_ID)
-            if channel and current_participants:
+            channel = await _get_channel(_G.CHANNEL_ID)
+            if channel and _G.current_participants:
                 guild = channel.guild if channel else None
                 name_parts = []
-                for uid in current_participants[:MAX_SLOTS]:
-                    name = participant_names.get(uid)
+                for uid in _G.current_participants[:_G.MAX_SLOTS]:
+                    name = _G.participant_names.get(uid)
                     if name is None:
                         member = guild.get_member(uid) if guild else None
                         name = member.display_name if member else f"<@{uid}>"
                     member = guild.get_member(uid) if guild else None
-                    has_priority = PRIORITY_ROLE_ID and member and any(r.id == PRIORITY_ROLE_ID for r in member.roles)
+                    has_priority = _G.PRIORITY_ROLE_ID and member and any(r.id == _G.PRIORITY_ROLE_ID for r in member.roles)
                     star = "⭐ " if has_priority else ""
                     name_parts.append(f"{star}{name}")
                 list_text = ", ".join(name_parts)
                 await _inf_send(channel, f"**Lista je:**\n{list_text}")
 
-            event_active = False
-            join_button_locked = False
-            _archive_event('inf', current_participants, participant_names)
-            current_participants = []
-            participant_names.clear()
+            _G.event_active = False
+            _G.join_button_locked = False
+            _archive_event('inf', _G.current_participants, _G.participant_names)
+            _G.current_participants = []
+            _G.participant_names.clear()
 
             await _disable_event_message()
-            _inf_schedule_cleanup(CHANNEL_ID)
+            _inf_schedule_cleanup(_G.CHANNEL_ID)
             print(f"🏁 INF Event finished at {now.strftime('%H:%M')}")
 
     except Exception as e:
         print(f"❌ event_scheduler error: {e}")
+
+
+@tasks.loop(minutes=1)
+async def event_scheduler():
+    await _for_each_guild(_event_scheduler_once)
 
 
 # ==========================================
@@ -1142,93 +1261,93 @@ def _get_vc_member_ids(guild, vc_id):
     return set()
 
 async def _disable_rp_event_message():
-    global rp_current_event_message
-    if rp_current_event_message:
+    pass  # (postavke i stanje su sada po serveru: _G)
+    if _G.rp_current_event_message:
         try:
             v = discord.ui.View()
             v.add_item(discord.ui.Button(label="Udi na RP listu", style=discord.ButtonStyle.success, disabled=True))
             v.add_item(discord.ui.Button(label="Izađi s RP liste", style=discord.ButtonStyle.danger, disabled=True))
-            await rp_current_event_message.edit(view=v)
+            await _G.rp_current_event_message.edit(view=v)
         except Exception as e:
             print(f"⚠️ _disable_rp_event_message: {e}")
-        rp_current_event_message = None
+        _G.rp_current_event_message = None
 
 async def _disable_biz_event_message():
-    global biz_current_event_message
-    if biz_current_event_message:
+    pass  # (postavke i stanje su sada po serveru: _G)
+    if _G.biz_current_event_message:
         try:
             v = discord.ui.View()
             v.add_item(discord.ui.Button(label="Udi na BIZ listu", style=discord.ButtonStyle.success, disabled=True))
             v.add_item(discord.ui.Button(label="Izađi s BIZ liste", style=discord.ButtonStyle.danger, disabled=True))
-            await biz_current_event_message.edit(view=v)
+            await _G.biz_current_event_message.edit(view=v)
         except Exception as e:
             print(f"⚠️ _disable_biz_event_message: {e}")
-        biz_current_event_message = None
+        _G.biz_current_event_message = None
 
 def build_rp_embed():
-    channel = bot.get_channel(RP_CHANNEL_ID)
+    channel = bot.get_channel(_G.RP_CHANNEL_ID)
     guild = channel.guild if channel else None
-    vc_ids = _get_vc_member_ids(guild, RP_MONITOR_VC_ID)
-    lines = _nh_lines(rp_current_participants, rp_participant_names, guild, RP_MAX_SLOTS,
-                      RP_PRIORITY_ROLE_ID, vc_ids, RP_MONITOR_VC_ID)
-    hours_str = ", ".join(f"{h:02d}:XX" for h in sorted(RP_HOURS)) if RP_HOURS else "*nije postavljeno*"
-    info = [("Vrijeme", f":{str(RP_START_MINUTE).zfill(2)} → :{str(RP_END_MINUTE).zfill(2)}\nizvlačenje :{str(RP_DRAW_MINUTE).zfill(2)}")]
+    vc_ids = _get_vc_member_ids(guild, _G.RP_MONITOR_VC_ID)
+    lines = _nh_lines(_G.rp_current_participants, _G.rp_participant_names, guild, _G.RP_MAX_SLOTS,
+                      _G.RP_PRIORITY_ROLE_ID, vc_ids, _G.RP_MONITOR_VC_ID)
+    hours_str = ", ".join(f"{h:02d}:XX" for h in sorted(_G.RP_HOURS)) if _G.RP_HOURS else "*nije postavljeno*"
+    info = [("Vrijeme", f":{str(_G.RP_START_MINUTE).zfill(2)} → :{str(_G.RP_END_MINUTE).zfill(2)}\nizvlačenje :{str(_G.RP_DRAW_MINUTE).zfill(2)}")]
     return build_nh_list_embed(
         title="NIGHTHAWK — RP Lista",
-        subtitle=f"Roleplay event — prvih **{RP_MAX_SLOTS}** dobiva ulaznicu. Sati: {hours_str}",
-        lines=lines, count=len(rp_current_participants), max_slots=RP_MAX_SLOTS,
-        locked=rp_join_button_locked, info=info,
+        subtitle=f"Roleplay event — prvih **{_G.RP_MAX_SLOTS}** dobiva ulaznicu. Sati: {hours_str}",
+        lines=lines, count=len(_G.rp_current_participants), max_slots=_G.RP_MAX_SLOTS,
+        locked=_G.rp_join_button_locked, info=info,
         footer="Klikni gumb ispod i uzmi ulaznicu",
-        legend=_VC_LEGEND if RP_MONITOR_VC_ID else _PRIO_LEGEND)
+        legend=_VC_LEGEND if _G.RP_MONITOR_VC_ID else _PRIO_LEGEND)
 
 def build_biz_embed():
-    channel = bot.get_channel(BIZ_CHANNEL_ID)
+    channel = bot.get_channel(_G.BIZ_CHANNEL_ID)
     guild = channel.guild if channel else None
-    vc_ids = _get_vc_member_ids(guild, BIZ_MONITOR_VC_ID)
-    lines = _nh_lines(biz_current_participants, biz_participant_names, guild, BIZ_MAX_SLOTS,
-                      BIZ_PRIORITY_ROLE_ID, vc_ids, BIZ_MONITOR_VC_ID)
-    info = [("Vrijeme", f"{format_biz_time_range()}\nizvlačenje :{str(BIZ_DRAW_MINUTE).zfill(2)}")]
+    vc_ids = _get_vc_member_ids(guild, _G.BIZ_MONITOR_VC_ID)
+    lines = _nh_lines(_G.biz_current_participants, _G.biz_participant_names, guild, _G.BIZ_MAX_SLOTS,
+                      _G.BIZ_PRIORITY_ROLE_ID, vc_ids, _G.BIZ_MONITOR_VC_ID)
+    info = [("Vrijeme", f"{format_biz_time_range()}\nizvlačenje :{str(_G.BIZ_DRAW_MINUTE).zfill(2)}")]
     return build_nh_list_embed(
         title="NIGHTHAWK — BIZ Lista",
-        subtitle=f"Business event — prvih **{BIZ_MAX_SLOTS}** dobiva mjesto.",
-        lines=lines, count=len(biz_current_participants), max_slots=BIZ_MAX_SLOTS,
-        locked=biz_join_button_locked, info=info,
+        subtitle=f"Business event — prvih **{_G.BIZ_MAX_SLOTS}** dobiva mjesto.",
+        lines=lines, count=len(_G.biz_current_participants), max_slots=_G.BIZ_MAX_SLOTS,
+        locked=_G.biz_join_button_locked, info=info,
         footer="Klikni gumb ispod i osiguraj mjesto",
-        legend=_VC_LEGEND if BIZ_MONITOR_VC_ID else _PRIO_LEGEND)
+        legend=_VC_LEGEND if _G.BIZ_MONITOR_VC_ID else _PRIO_LEGEND)
 
 
 def format_biz_time_range():
     """Show the configured BIZ interval with its scheduled clock hours."""
-    if not BIZ_HOURS:
-        return f":{BIZ_START_MINUTE:02d} → :{BIZ_END_MINUTE:02d}"
+    if not _G.BIZ_HOURS:
+        return f":{_G.BIZ_START_MINUTE:02d} → :{_G.BIZ_END_MINUTE:02d}"
 
-    duration = (BIZ_END_MINUTE - BIZ_START_MINUTE) % 60
+    duration = (_G.BIZ_END_MINUTE - _G.BIZ_START_MINUTE) % 60
     ranges = []
-    for start_hour in sorted(BIZ_HOURS):
-        start_total = start_hour * 60 + BIZ_START_MINUTE
+    for start_hour in sorted(_G.BIZ_HOURS):
+        start_total = start_hour * 60 + _G.BIZ_START_MINUTE
         end_total = start_total + duration
         end_hour = (end_total // 60) % 24
         ranges.append(
-            f"{start_hour:02d}:{BIZ_START_MINUTE:02d} → "
-            f"{end_hour:02d}:{BIZ_END_MINUTE:02d}"
+            f"{start_hour:02d}:{_G.BIZ_START_MINUTE:02d} → "
+            f"{end_hour:02d}:{_G.BIZ_END_MINUTE:02d}"
         )
     return " | ".join(ranges)
 
 
 async def update_rp_message():
-    if rp_current_event_message:
-        await rp_current_event_message.edit(embed=build_rp_embed(), view=RPJoinButtonView())
+    if _G.rp_current_event_message:
+        await _G.rp_current_event_message.edit(embed=build_rp_embed(), view=RPJoinButtonView())
 
 async def update_biz_message():
-    if biz_current_event_message:
-        await biz_current_event_message.edit(embed=build_biz_embed(), view=BIZJoinButtonView())
+    if _G.biz_current_event_message:
+        await _G.biz_current_event_message.edit(embed=build_biz_embed(), view=BIZJoinButtonView())
 
 async def send_rp_vc_reminders():
-    if not rp_current_participants:
+    if not _G.rp_current_participants:
         return 0, 0
-    deadline = str(RP_DRAW_MINUTE).zfill(2)
+    deadline = str(_G.RP_DRAW_MINUTE).zfill(2)
     sent = failed = 0
-    for uid in list(rp_current_participants):
+    for uid in list(_G.rp_current_participants):
         user = bot.get_user(uid)
         if user is None:
             try:
@@ -1245,11 +1364,11 @@ async def send_rp_vc_reminders():
     return sent, failed
 
 async def send_biz_vc_reminders():
-    if not biz_current_participants:
+    if not _G.biz_current_participants:
         return 0, 0
-    deadline = str(BIZ_DRAW_MINUTE).zfill(2)
+    deadline = str(_G.BIZ_DRAW_MINUTE).zfill(2)
     sent = failed = 0
-    for uid in list(biz_current_participants):
+    for uid in list(_G.biz_current_participants):
         user = bot.get_user(uid)
         if user is None:
             try:
@@ -1282,44 +1401,44 @@ class RPJoinButtonView(discord.ui.View):
 
     @discord.ui.button(label="Udi na RP listu", style=discord.ButtonStyle.primary, custom_id="rp_join")
     async def join(self, interaction: discord.Interaction, button: discord.ui.Button):
-        global rp_current_participants, rp_join_button_locked
+        pass  # (postavke i stanje su sada po serveru: _G)
         try:
-            if not rp_event_active:
+            if not _G.rp_event_active:
                 await interaction.response.send_message("❌ RP event nije aktivan!", ephemeral=True); return
-            if rp_join_button_locked:
+            if _G.rp_join_button_locked:
                 await interaction.response.send_message("🔒 Lista je zaključana!", ephemeral=True); return
-            if interaction.user.id in BAN_USERS:
+            if interaction.user.id in _G.BAN_USERS:
                 await interaction.response.send_message("🚫 Baniran/a si.", ephemeral=True); return
-            if interaction.user.id in rp_current_participants:
+            if interaction.user.id in _G.rp_current_participants:
                 await interaction.response.send_message("⚠️ Već si na listi!", ephemeral=True); return
 
             guild = interaction.guild
             member = guild.get_member(interaction.user.id) if guild else None
             nick = member.display_name if member else interaction.user.display_name
-            has_priority = bool(RP_PRIORITY_ROLE_ID and member and any(r.id == RP_PRIORITY_ROLE_ID for r in member.roles))
+            has_priority = bool(_G.RP_PRIORITY_ROLE_ID and member and any(r.id == _G.RP_PRIORITY_ROLE_ID for r in member.roles))
 
-            if len(rp_current_participants) >= RP_MAX_SLOTS:
+            if len(_G.rp_current_participants) >= _G.RP_MAX_SLOTS:
                 if has_priority:
-                    bumped = _priority_bump(guild, rp_current_participants, RP_PRIORITY_ROLE_ID, interaction.user.id)
+                    bumped = _priority_bump(guild, _G.rp_current_participants, _G.RP_PRIORITY_ROLE_ID, interaction.user.id)
                     if bumped is None:
                         await interaction.response.send_message("❌ Lista je puna i svi imaju priority rol.", ephemeral=True); return
-                    rp_current_participants.remove(bumped)
-                    rp_current_participants.append(interaction.user.id)
-                    rp_participant_names[interaction.user.id] = nick
+                    _G.rp_current_participants.remove(bumped)
+                    _G.rp_current_participants.append(interaction.user.id)
+                    _G.rp_participant_names[interaction.user.id] = nick
                     bm = guild.get_member(bumped) if guild else None
-                    bn = bm.display_name if bm else rp_participant_names.get(bumped, f"<@{bumped}>")
+                    bn = bm.display_name if bm else _G.rp_participant_names.get(bumped, f"<@{bumped}>")
                     await interaction.response.send_message(f"⭐ Ušao/la priority rolom! **{bn}** izbačen/a.", ephemeral=True)
                     await update_rp_message()
-                    ch = bot.get_channel(RP_CHANNEL_ID)
+                    ch = bot.get_channel(_G.RP_CHANNEL_ID)
                     if ch: await ch.send(f"⭐ **{nick}** ušao/la priority rolom i izbacio/la **{bn}** s RP liste!")
                 else:
-                    await interaction.response.send_message(f"❌ Lista je puna ({RP_MAX_SLOTS}/{RP_MAX_SLOTS}).", ephemeral=True)
+                    await interaction.response.send_message(f"❌ Lista je puna ({_G.RP_MAX_SLOTS}/{_G.RP_MAX_SLOTS}).", ephemeral=True)
                 return
 
-            rp_current_participants.append(interaction.user.id)
-            rp_participant_names[interaction.user.id] = nick
+            _G.rp_current_participants.append(interaction.user.id)
+            _G.rp_participant_names[interaction.user.id] = nick
             prefix = "⭐ " if has_priority else ""
-            await interaction.response.send_message(f"✅ **{prefix}{nick}** na RP listi! ({len(rp_current_participants)}/{RP_MAX_SLOTS})", ephemeral=True)
+            await interaction.response.send_message(f"✅ **{prefix}{nick}** na RP listi! ({len(_G.rp_current_participants)}/{_G.RP_MAX_SLOTS})", ephemeral=True)
             await update_rp_message()
         except Exception as e:
             print(f"❌ rp_join: {e}")
@@ -1328,15 +1447,15 @@ class RPJoinButtonView(discord.ui.View):
 
     @discord.ui.button(label="Izađi s RP liste", style=discord.ButtonStyle.danger, custom_id="rp_leave")
     async def leave(self, interaction: discord.Interaction, button: discord.ui.Button):
-        global rp_current_participants
+        pass  # (postavke i stanje su sada po serveru: _G)
         try:
-            if not rp_event_active:
+            if not _G.rp_event_active:
                 await interaction.response.send_message("❌ Nema aktivnog RP eventa.", ephemeral=True); return
-            if rp_join_button_locked:
+            if _G.rp_join_button_locked:
                 await interaction.response.send_message("🔒 Lista je zaključana.", ephemeral=True); return
-            if interaction.user.id not in rp_current_participants:
+            if interaction.user.id not in _G.rp_current_participants:
                 await interaction.response.send_message("⚠️ Nisi na RP listi!", ephemeral=True); return
-            rp_current_participants.remove(interaction.user.id)
+            _G.rp_current_participants.remove(interaction.user.id)
             guild = interaction.guild
             member = guild.get_member(interaction.user.id) if guild else None
             nick = member.display_name if member else interaction.user.display_name
@@ -1354,44 +1473,44 @@ class BIZJoinButtonView(discord.ui.View):
 
     @discord.ui.button(label="Udi na BIZ listu", style=discord.ButtonStyle.success, custom_id="biz_join")
     async def join(self, interaction: discord.Interaction, button: discord.ui.Button):
-        global biz_current_participants, biz_join_button_locked
+        pass  # (postavke i stanje su sada po serveru: _G)
         try:
-            if not biz_event_active:
+            if not _G.biz_event_active:
                 await interaction.response.send_message("❌ BIZ event nije aktivan!", ephemeral=True); return
-            if biz_join_button_locked:
+            if _G.biz_join_button_locked:
                 await interaction.response.send_message("🔒 Lista je zaključana!", ephemeral=True); return
-            if interaction.user.id in BAN_USERS:
+            if interaction.user.id in _G.BAN_USERS:
                 await interaction.response.send_message("🚫 Baniran/a si.", ephemeral=True); return
-            if interaction.user.id in biz_current_participants:
+            if interaction.user.id in _G.biz_current_participants:
                 await interaction.response.send_message("⚠️ Već si na listi!", ephemeral=True); return
 
             guild = interaction.guild
             member = guild.get_member(interaction.user.id) if guild else None
             nick = member.display_name if member else interaction.user.display_name
-            has_priority = bool(BIZ_PRIORITY_ROLE_ID and member and any(r.id == BIZ_PRIORITY_ROLE_ID for r in member.roles))
+            has_priority = bool(_G.BIZ_PRIORITY_ROLE_ID and member and any(r.id == _G.BIZ_PRIORITY_ROLE_ID for r in member.roles))
 
-            if len(biz_current_participants) >= BIZ_MAX_SLOTS:
+            if len(_G.biz_current_participants) >= _G.BIZ_MAX_SLOTS:
                 if has_priority:
-                    bumped = _priority_bump(guild, biz_current_participants, BIZ_PRIORITY_ROLE_ID, interaction.user.id)
+                    bumped = _priority_bump(guild, _G.biz_current_participants, _G.BIZ_PRIORITY_ROLE_ID, interaction.user.id)
                     if bumped is None:
                         await interaction.response.send_message("❌ Lista je puna i svi imaju priority rol.", ephemeral=True); return
-                    biz_current_participants.remove(bumped)
-                    biz_current_participants.append(interaction.user.id)
-                    biz_participant_names[interaction.user.id] = nick
+                    _G.biz_current_participants.remove(bumped)
+                    _G.biz_current_participants.append(interaction.user.id)
+                    _G.biz_participant_names[interaction.user.id] = nick
                     bm = guild.get_member(bumped) if guild else None
-                    bn = bm.display_name if bm else biz_participant_names.get(bumped, f"<@{bumped}>")
+                    bn = bm.display_name if bm else _G.biz_participant_names.get(bumped, f"<@{bumped}>")
                     await interaction.response.send_message(f"⭐ Ušao/la priority rolom! **{bn}** izbačen/a.", ephemeral=True)
                     await update_biz_message()
-                    ch = bot.get_channel(BIZ_CHANNEL_ID)
+                    ch = bot.get_channel(_G.BIZ_CHANNEL_ID)
                     if ch: await ch.send(f"⭐ **{nick}** ušao/la priority rolom i izbacio/la **{bn}** s BIZ liste!")
                 else:
-                    await interaction.response.send_message(f"❌ Lista je puna ({BIZ_MAX_SLOTS}/{BIZ_MAX_SLOTS}).", ephemeral=True)
+                    await interaction.response.send_message(f"❌ Lista je puna ({_G.BIZ_MAX_SLOTS}/{_G.BIZ_MAX_SLOTS}).", ephemeral=True)
                 return
 
-            biz_current_participants.append(interaction.user.id)
-            biz_participant_names[interaction.user.id] = nick
+            _G.biz_current_participants.append(interaction.user.id)
+            _G.biz_participant_names[interaction.user.id] = nick
             prefix = "⭐ " if has_priority else ""
-            await interaction.response.send_message(f"✅ **{prefix}{nick}** na BIZ listi! ({len(biz_current_participants)}/{BIZ_MAX_SLOTS})", ephemeral=True)
+            await interaction.response.send_message(f"✅ **{prefix}{nick}** na BIZ listi! ({len(_G.biz_current_participants)}/{_G.BIZ_MAX_SLOTS})", ephemeral=True)
             await update_biz_message()
         except Exception as e:
             print(f"❌ biz_join: {e}")
@@ -1400,15 +1519,15 @@ class BIZJoinButtonView(discord.ui.View):
 
     @discord.ui.button(label="Izađi s BIZ liste", style=discord.ButtonStyle.danger, custom_id="biz_leave")
     async def leave(self, interaction: discord.Interaction, button: discord.ui.Button):
-        global biz_current_participants
+        pass  # (postavke i stanje su sada po serveru: _G)
         try:
-            if not biz_event_active:
+            if not _G.biz_event_active:
                 await interaction.response.send_message("❌ Nema aktivnog BIZ eventa.", ephemeral=True); return
-            if biz_join_button_locked:
+            if _G.biz_join_button_locked:
                 await interaction.response.send_message("🔒 Lista je zaključana.", ephemeral=True); return
-            if interaction.user.id not in biz_current_participants:
+            if interaction.user.id not in _G.biz_current_participants:
                 await interaction.response.send_message("⚠️ Nisi na BIZ listi!", ephemeral=True); return
-            biz_current_participants.remove(interaction.user.id)
+            _G.biz_current_participants.remove(interaction.user.id)
             guild = interaction.guild
             member = guild.get_member(interaction.user.id) if guild else None
             nick = member.display_name if member else interaction.user.display_name
@@ -1423,15 +1542,23 @@ class BIZJoinButtonView(discord.ui.View):
 # ==========================================
 # RP & BIZ SCHEDULERS
 # ==========================================
+async def _rp_vc_status_refresh_once():
+    if _G.rp_event_active and _G.RP_MONITOR_VC_ID and _G.rp_current_event_message:
+        await update_rp_message()
+
+
 @tasks.loop(seconds=1)
 async def rp_vc_status_refresh():
-    if rp_event_active and RP_MONITOR_VC_ID and rp_current_event_message:
-        await update_rp_message()
+    await _for_each_guild(_rp_vc_status_refresh_once)
+
+async def _biz_vc_status_refresh_once():
+    if _G.biz_event_active and _G.BIZ_MONITOR_VC_ID and _G.biz_current_event_message:
+        await update_biz_message()
+
 
 @tasks.loop(seconds=1)
 async def biz_vc_status_refresh():
-    if biz_event_active and BIZ_MONITOR_VC_ID and biz_current_event_message:
-        await update_biz_message()
+    await _for_each_guild(_biz_vc_status_refresh_once)
 
 def _draw_winner(participants, history, blacklist):
     """Pick a random eligible winner. Returns (winner_id, winner_history)."""
@@ -1446,174 +1573,182 @@ def _draw_winner(participants, history, blacklist):
 
 async def _run_rp_event(channel):
     """Full RP event flow: start → draw → end (called by scheduler)."""
-    global rp_event_active, rp_join_button_locked, rp_current_participants, rp_participant_names, rp_current_event_message, rp_last_winner_id, rp_winner_history
+    pass  # (postavke i stanje su sada po serveru: _G)
     now = datetime.now(TIMEZONE)
     minute = now.minute
 
     # START
-    if minute == RP_START_MINUTE and not rp_event_active:
-        rp_event_active = True
-        rp_join_button_locked = False
-        _archive_event('rp', rp_current_participants, rp_participant_names)
-        rp_current_participants = []
-        rp_participant_names.clear()
+    if minute == _G.RP_START_MINUTE and not _G.rp_event_active:
+        _G.rp_event_active = True
+        _G.rp_join_button_locked = False
+        _archive_event('rp', _G.rp_current_participants, _G.rp_participant_names)
+        _G.rp_current_participants = []
+        _G.rp_participant_names.clear()
         embed = build_rp_embed()
         view = RPJoinButtonView()
         msg = await channel.send(embed=embed, view=view)
-        rp_current_event_message = msg
-        await channel.send(f"@everyone 🎭 **RP lista je počela! Prvih {RP_MAX_SLOTS} ulaze na listu! 🎭**")
+        _G.rp_current_event_message = msg
+        await channel.send(f"@everyone 🎭 **RP lista je počela! Prvih {_G.RP_MAX_SLOTS} ulaze na listu! 🎭**")
         print(f"✅ RP Event started at {now.strftime('%H:%M')}")
 
     # VC REMINDER
-    if RP_VC_REMIND_MINUTE is not None and minute == RP_VC_REMIND_MINUTE and rp_event_active:
+    if _G.RP_VC_REMIND_MINUTE is not None and minute == _G.RP_VC_REMIND_MINUTE and _G.rp_event_active:
         await send_rp_vc_reminders()
 
     # DRAW
-    if minute == RP_DRAW_MINUTE and rp_event_active:
-        if len(rp_current_participants) == 0:
+    if minute == _G.RP_DRAW_MINUTE and _G.rp_event_active:
+        if len(_G.rp_current_participants) == 0:
             await channel.send("😢 **Nitko nije na RP listi.**")
         else:
-            winner_id, rp_winner_history = _draw_winner(rp_current_participants, rp_winner_history, BLACKLIST_USERS)
+            winner_id, _G.rp_winner_history = _draw_winner(_G.rp_current_participants, _G.rp_winner_history, _G.BLACKLIST_USERS)
             if winner_id is None:
                 await channel.send("⚠️ **Nitko nije prihvatljiv za izvlačenje** — svi na blacklisti.")
             else:
-                rp_last_winner_id = winner_id
+                _G.rp_last_winner_id = winner_id
                 w = bot.get_user(winner_id)
                 wm = w.mention if w else f"<@{winner_id}>"
                 await channel.send(f"🎭🎉 **RP pobjednik: {wm}!** 🎭")
         print(f"🎲 RP Draw done at {now.strftime('%H:%M')}")
 
     # END
-    if minute == RP_END_MINUTE and rp_event_active:
-        rp_join_button_locked = True
+    if minute == _G.RP_END_MINUTE and _G.rp_event_active:
+        _G.rp_join_button_locked = True
         await update_rp_message()
         guild = channel.guild
-        if rp_current_participants:
+        if _G.rp_current_participants:
             name_parts = []
-            for uid in rp_current_participants[:RP_MAX_SLOTS]:
-                name = rp_participant_names.get(uid)
+            for uid in _G.rp_current_participants[:_G.RP_MAX_SLOTS]:
+                name = _G.rp_participant_names.get(uid)
                 if name is None:
                     m = guild.get_member(uid) if guild else None
                     name = m.display_name if m else f"<@{uid}>"
                 m = guild.get_member(uid) if guild else None
-                star = "⭐ " if (RP_PRIORITY_ROLE_ID and m and any(r.id == RP_PRIORITY_ROLE_ID for r in m.roles)) else ""
+                star = "⭐ " if (_G.RP_PRIORITY_ROLE_ID and m and any(r.id == _G.RP_PRIORITY_ROLE_ID for r in m.roles)) else ""
                 name_parts.append(f"{star}{name}")
             await channel.send(f"**RP Lista je:**\n{', '.join(name_parts)}")
-        rp_event_active = False
-        rp_join_button_locked = False
-        _archive_event('rp', rp_current_participants, rp_participant_names)
-        rp_current_participants = []
-        rp_participant_names.clear()
+        _G.rp_event_active = False
+        _G.rp_join_button_locked = False
+        _archive_event('rp', _G.rp_current_participants, _G.rp_participant_names)
+        _G.rp_current_participants = []
+        _G.rp_participant_names.clear()
         await _disable_rp_event_message()
         print(f"🏁 RP Event finished at {now.strftime('%H:%M')}")
 
 async def _run_biz_event(channel):
     """Full BIZ event flow."""
-    global biz_event_active, biz_join_button_locked, biz_current_participants, biz_participant_names, biz_current_event_message, biz_last_winner_id, biz_winner_history
+    pass  # (postavke i stanje su sada po serveru: _G)
     now = datetime.now(TIMEZONE)
     minute = now.minute
 
-    if minute == BIZ_START_MINUTE and not biz_event_active:
-        biz_event_active = True
-        biz_join_button_locked = False
-        _archive_event('biz', biz_current_participants, biz_participant_names)
-        biz_current_participants = []
-        biz_participant_names.clear()
+    if minute == _G.BIZ_START_MINUTE and not _G.biz_event_active:
+        _G.biz_event_active = True
+        _G.biz_join_button_locked = False
+        _archive_event('biz', _G.biz_current_participants, _G.biz_participant_names)
+        _G.biz_current_participants = []
+        _G.biz_participant_names.clear()
         embed = build_biz_embed()
         view = BIZJoinButtonView()
         msg = await channel.send(embed=embed, view=view)
-        biz_current_event_message = msg
-        await channel.send(f"@everyone 💼 **BIZ lista je počela! Prvih {BIZ_MAX_SLOTS} ulaze! 💼**")
+        _G.biz_current_event_message = msg
+        await channel.send(f"@everyone 💼 **BIZ lista je počela! Prvih {_G.BIZ_MAX_SLOTS} ulaze! 💼**")
         print(f"✅ BIZ Event started at {now.strftime('%H:%M')}")
 
-    if BIZ_VC_REMIND_MINUTE is not None and minute == BIZ_VC_REMIND_MINUTE and biz_event_active:
+    if _G.BIZ_VC_REMIND_MINUTE is not None and minute == _G.BIZ_VC_REMIND_MINUTE and _G.biz_event_active:
         await send_biz_vc_reminders()
 
-    if minute == BIZ_DRAW_MINUTE and biz_event_active:
-        if len(biz_current_participants) == 0:
+    if minute == _G.BIZ_DRAW_MINUTE and _G.biz_event_active:
+        if len(_G.biz_current_participants) == 0:
             await channel.send("😢 **Nitko nije na BIZ listi.**")
         else:
-            winner_id, biz_winner_history = _draw_winner(biz_current_participants, biz_winner_history, BLACKLIST_USERS)
+            winner_id, _G.biz_winner_history = _draw_winner(_G.biz_current_participants, _G.biz_winner_history, _G.BLACKLIST_USERS)
             if winner_id is None:
                 await channel.send("⚠️ **Nitko nije prihvatljiv za izvlačenje** — svi na blacklisti.")
             else:
-                biz_last_winner_id = winner_id
+                _G.biz_last_winner_id = winner_id
                 w = bot.get_user(winner_id)
                 wm = w.mention if w else f"<@{winner_id}>"
                 await channel.send(f"💼🎉 **BIZ pobjednik: {wm}!** 💼")
         print(f"🎲 BIZ Draw done at {now.strftime('%H:%M')}")
 
-    if minute == BIZ_END_MINUTE and biz_event_active:
-        biz_join_button_locked = True
+    if minute == _G.BIZ_END_MINUTE and _G.biz_event_active:
+        _G.biz_join_button_locked = True
         await update_biz_message()
         guild = channel.guild
-        if biz_current_participants:
+        if _G.biz_current_participants:
             name_parts = []
-            for uid in biz_current_participants[:BIZ_MAX_SLOTS]:
-                name = biz_participant_names.get(uid)
+            for uid in _G.biz_current_participants[:_G.BIZ_MAX_SLOTS]:
+                name = _G.biz_participant_names.get(uid)
                 if name is None:
                     m = guild.get_member(uid) if guild else None
                     name = m.display_name if m else f"<@{uid}>"
                 m = guild.get_member(uid) if guild else None
-                star = "⭐ " if (BIZ_PRIORITY_ROLE_ID and m and any(r.id == BIZ_PRIORITY_ROLE_ID for r in m.roles)) else ""
+                star = "⭐ " if (_G.BIZ_PRIORITY_ROLE_ID and m and any(r.id == _G.BIZ_PRIORITY_ROLE_ID for r in m.roles)) else ""
                 name_parts.append(f"{star}{name}")
             await channel.send(f"**BIZ Lista je:**\n{', '.join(name_parts)}")
-        biz_event_active = False
-        biz_join_button_locked = False
-        _archive_event('biz', biz_current_participants, biz_participant_names)
-        biz_current_participants = []
-        biz_participant_names.clear()
+        _G.biz_event_active = False
+        _G.biz_join_button_locked = False
+        _archive_event('biz', _G.biz_current_participants, _G.biz_participant_names)
+        _G.biz_current_participants = []
+        _G.biz_participant_names.clear()
         await _disable_biz_event_message()
         print(f"🏁 BIZ Event finished at {now.strftime('%H:%M')}")
 
-@tasks.loop(minutes=1)
-async def rp_event_scheduler():
+async def _rp_event_scheduler_once():
     try:
-        if RP_CHANNEL_ID == 0:
+        if _G.RP_CHANNEL_ID == 0:
             return
         now = datetime.now(TIMEZONE)
         hour, minute = now.hour, now.minute
-        channel = await _get_channel(RP_CHANNEL_ID)
+        channel = await _get_channel(_G.RP_CHANNEL_ID)
         if not channel:
-            print(f"❌ RP Channel {RP_CHANNEL_ID} not found!")
+            print(f"❌ RP Channel {_G.RP_CHANNEL_ID} not found!")
             return
         # Ako event već traje, nastavi ga pratiti čak i ako sat više nije u RP_HOURS
-        if rp_event_active:
+        if _G.rp_event_active:
             await _run_rp_event(channel)
             return
-        if not RP_HOURS or hour not in RP_HOURS:
+        if not _G.RP_HOURS or hour not in _G.RP_HOURS:
             return
         # 5-min reminder before start
-        reminder_minute = (RP_START_MINUTE - 5) % 60
+        reminder_minute = (_G.RP_START_MINUTE - 5) % 60
         if minute == reminder_minute:
             await channel.send("⏳ **RP lista počinje za 5 minuta — budite spremni! 🎭**")
         await _run_rp_event(channel)
     except Exception as e:
         print(f"❌ rp_event_scheduler error: {e}")
 
+
 @tasks.loop(minutes=1)
-async def biz_event_scheduler():
+async def rp_event_scheduler():
+    await _for_each_guild(_rp_event_scheduler_once)
+
+async def _biz_event_scheduler_once():
     try:
-        if BIZ_CHANNEL_ID == 0:
+        if _G.BIZ_CHANNEL_ID == 0:
             return
         now = datetime.now(TIMEZONE)
         hour, minute = now.hour, now.minute
-        channel = await _get_channel(BIZ_CHANNEL_ID)
+        channel = await _get_channel(_G.BIZ_CHANNEL_ID)
         if not channel:
-            print(f"❌ BIZ Channel {BIZ_CHANNEL_ID} not found!")
+            print(f"❌ BIZ Channel {_G.BIZ_CHANNEL_ID} not found!")
             return
         # Ako event već traje, nastavi ga pratiti čak i ako sat više nije u BIZ_HOURS
-        if biz_event_active:
+        if _G.biz_event_active:
             await _run_biz_event(channel)
             return
-        if not BIZ_HOURS or hour not in BIZ_HOURS:
+        if not _G.BIZ_HOURS or hour not in _G.BIZ_HOURS:
             return
-        reminder_minute = (BIZ_START_MINUTE - 5) % 60
+        reminder_minute = (_G.BIZ_START_MINUTE - 5) % 60
         if minute == reminder_minute:
             await channel.send("⏳ **BIZ lista počinje za 5 minuta — budite spremni! 💼**")
         await _run_biz_event(channel)
     except Exception as e:
         print(f"❌ biz_event_scheduler error: {e}")
+
+
+@tasks.loop(minutes=1)
+async def biz_event_scheduler():
+    await _for_each_guild(_biz_event_scheduler_once)
 
 
 # ==========================================
@@ -1626,38 +1761,38 @@ class RPSetupModal(discord.ui.Modal, title="⚙️ Nighthawk — RP Konfiguracij
         self.kanal_id = discord.ui.TextInput(
             label="Kanal ID za RP event",
             placeholder="Desni klik na kanal → Kopiraj ID",
-            default=str(RP_CHANNEL_ID) if RP_CHANNEL_ID != 0 else "",
+            default=str(_G.RP_CHANNEL_ID) if _G.RP_CHANNEL_ID != 0 else "",
             required=False, max_length=25,
         )
         self.vremena = discord.ui.TextInput(
             label="Start i kraj (dvije minute, razmak)",
             placeholder="npr. 25 40",
-            default=f"{RP_START_MINUTE} {RP_END_MINUTE}",
+            default=f"{_G.RP_START_MINUTE} {_G.RP_END_MINUTE}",
             required=False, max_length=10,
         )
         self.izvlacenje = discord.ui.TextInput(
             label="Izvlačenje (minuta između starta i kraja)",
             placeholder="npr. 35",
-            default=str(RP_DRAW_MINUTE),
+            default=str(_G.RP_DRAW_MINUTE),
             required=False, max_length=3,
         )
         self.slotovi = discord.ui.TextInput(
             label="Max slotova (1–100)",
             placeholder="npr. 10",
-            default=str(RP_MAX_SLOTS),
+            default=str(_G.RP_MAX_SLOTS),
             required=False, max_length=3,
         )
         self.vc_remind = discord.ui.TextInput(
             label="VC podsjetnik (minuta) — prazno = isključeno",
             placeholder="npr. 32 — prazno za isključiti",
-            default=str(RP_VC_REMIND_MINUTE) if RP_VC_REMIND_MINUTE is not None else "",
+            default=str(_G.RP_VC_REMIND_MINUTE) if _G.RP_VC_REMIND_MINUTE is not None else "",
             required=False, max_length=3,
         )
         for item in [self.kanal_id, self.vremena, self.izvlacenje, self.slotovi, self.vc_remind]:
             self.add_item(item)
 
     async def on_submit(self, interaction: discord.Interaction):
-        global RP_CHANNEL_ID, RP_START_MINUTE, RP_END_MINUTE, RP_DRAW_MINUTE, RP_MAX_SLOTS, RP_VC_REMIND_MINUTE
+        pass  # (postavke i stanje su sada po serveru: _G)
         guild = bot.get_guild(self.guild_id)
         errors, applied = [], []
 
@@ -1681,12 +1816,12 @@ class RPSetupModal(discord.ui.Modal, title="⚙️ Nighthawk — RP Konfiguracij
                     s, e = int(parts[0]), int(parts[1])
                     if not (0 <= s <= 59 and 0 <= e <= 59): errors.append("❌ Vremena: minute moraju biti 0–59.")
                     elif s == e: errors.append("❌ Vremena: start i kraj ne mogu biti isti.")
-                    elif rp_event_active: errors.append("⚠️ Ne možeš mijenjati dok event traje.")
+                    elif _G.rp_event_active: errors.append("⚠️ Ne možeš mijenjati dok event traje.")
                     else: new_start, new_end = s, e
                 except ValueError: errors.append("❌ Vremena: upiši dva broja.")
 
-        eff_start = new_start if new_start is not None else RP_START_MINUTE
-        eff_end   = new_end   if new_end   is not None else RP_END_MINUTE
+        eff_start = new_start if new_start is not None else _G.RP_START_MINUTE
+        eff_end   = new_end   if new_end   is not None else _G.RP_END_MINUTE
 
         new_draw = None
         raw_dr = self.izvlacenje.value.strip()
@@ -1702,7 +1837,7 @@ class RPSetupModal(discord.ui.Modal, title="⚙️ Nighthawk — RP Konfiguracij
                         valid_draw = d > eff_start or d < eff_end
                     if not valid_draw:
                         errors.append(f"❌ Izvlačenje mora biti između :{str(eff_start).zfill(2)} i :{str(eff_end).zfill(2)}.")
-                    elif rp_event_active: errors.append("⚠️ Ne možeš mijenjati dok event traje.")
+                    elif _G.rp_event_active: errors.append("⚠️ Ne možeš mijenjati dok event traje.")
                     else: new_draw = d
             except ValueError: errors.append("❌ Izvlačenje: upiši broj.")
 
@@ -1712,7 +1847,7 @@ class RPSetupModal(discord.ui.Modal, title="⚙️ Nighthawk — RP Konfiguracij
             try:
                 sl = int(raw_sl)
                 if not (1 <= sl <= 100): errors.append("❌ Slotovi: 1–100.")
-                elif rp_event_active: errors.append("⚠️ Ne možeš mijenjati dok event traje.")
+                elif _G.rp_event_active: errors.append("⚠️ Ne možeš mijenjati dok event traje.")
                 else: new_slots = sl
             except ValueError: errors.append("❌ Slotovi: upiši broj.")
 
@@ -1732,19 +1867,19 @@ class RPSetupModal(discord.ui.Modal, title="⚙️ Nighthawk — RP Konfiguracij
             return
 
         if new_channel_id is not None:
-            RP_CHANNEL_ID = new_channel_id; applied.append(f"📡 Kanal: <#{RP_CHANNEL_ID}>")
+            _G.RP_CHANNEL_ID = new_channel_id; applied.append(f"📡 Kanal: <#{_G.RP_CHANNEL_ID}>")
         if new_start is not None:
-            RP_START_MINUTE, RP_END_MINUTE = new_start, new_end
+            _G.RP_START_MINUTE, _G.RP_END_MINUTE = new_start, new_end
             applied.append(f"⏰ Start/kraj: :{str(new_start).zfill(2)} → :{str(new_end).zfill(2)}")
         if new_draw is not None:
-            RP_DRAW_MINUTE = new_draw; applied.append(f"🎲 Izvlačenje: :{str(new_draw).zfill(2)}")
+            _G.RP_DRAW_MINUTE = new_draw; applied.append(f"🎲 Izvlačenje: :{str(new_draw).zfill(2)}")
         if new_slots is not None:
-            RP_MAX_SLOTS = new_slots; applied.append(f"👥 Max slotova: {new_slots}")
+            _G.RP_MAX_SLOTS = new_slots; applied.append(f"👥 Max slotova: {new_slots}")
         if new_vc != -1:
-            if new_vc is None and RP_VC_REMIND_MINUTE is not None:
-                RP_VC_REMIND_MINUTE = None; applied.append("🎙️ VC podsjetnik: isključen")
+            if new_vc is None and _G.RP_VC_REMIND_MINUTE is not None:
+                _G.RP_VC_REMIND_MINUTE = None; applied.append("🎙️ VC podsjetnik: isključen")
             elif new_vc is not None:
-                RP_VC_REMIND_MINUTE = new_vc; applied.append(f"🎙️ VC podsjetnik: :{str(new_vc).zfill(2)}")
+                _G.RP_VC_REMIND_MINUTE = new_vc; applied.append(f"🎙️ VC podsjetnik: :{str(new_vc).zfill(2)}")
         if applied:
             save_settings()
 
@@ -1756,7 +1891,7 @@ class RPSetupModal(discord.ui.Modal, title="⚙️ Nighthawk — RP Konfiguracij
 class RPHoursModal(discord.ui.Modal, title="📅 RP Event — Sati (max 3 puta/dan)"):
     def __init__(self):
         super().__init__()
-        current = " ".join(str(h) for h in sorted(RP_HOURS)) if RP_HOURS else ""
+        current = " ".join(str(h) for h in sorted(_G.RP_HOURS)) if _G.RP_HOURS else ""
         self.sati = discord.ui.TextInput(
             label="Sati (24h format, razmak između, max 3)",
             placeholder="npr. 12 18 22 — prazno za isključiti sve",
@@ -1766,10 +1901,10 @@ class RPHoursModal(discord.ui.Modal, title="📅 RP Event — Sati (max 3 puta/d
         self.add_item(self.sati)
 
     async def on_submit(self, interaction: discord.Interaction):
-        global RP_HOURS
+        pass  # (postavke i stanje su sada po serveru: _G)
         raw = self.sati.value.strip()
         if not raw:
-            RP_HOURS = []
+            _G.RP_HOURS = []
             save_settings()
             await interaction.response.send_message("✅ RP sati obrisani — event neće se pokretati automatski.", ephemeral=True)
             return
@@ -1782,9 +1917,9 @@ class RPHoursModal(discord.ui.Modal, title="📅 RP Event — Sati (max 3 puta/d
                 await interaction.response.send_message("❌ Sati moraju biti 0–23.", ephemeral=True); return
             if len(hours) != len(set(hours)):
                 await interaction.response.send_message("❌ Sati se ne smiju ponavljati.", ephemeral=True); return
-            RP_HOURS = hours
+            _G.RP_HOURS = hours
             save_settings()
-            hrs = ", ".join(f"**{h:02d}:XX**" for h in sorted(RP_HOURS))
+            hrs = ", ".join(f"**{h:02d}:XX**" for h in sorted(_G.RP_HOURS))
             await interaction.response.send_message(f"✅ RP sati postavljeni: {hrs}", ephemeral=True)
         except ValueError:
             await interaction.response.send_message("❌ Upiši samo brojeve (npr. `12 18 22`).", ephemeral=True)
@@ -1796,24 +1931,24 @@ class RPPriorityRoleModal(discord.ui.Modal, title="⭐ RP Priority Rola"):
         self.role_id = discord.ui.TextInput(
             label="ID priority role — prazno = ukloni",
             placeholder="Desni klik na rolu → Kopiraj ID",
-            default=str(RP_PRIORITY_ROLE_ID) if RP_PRIORITY_ROLE_ID else "",
+            default=str(_G.RP_PRIORITY_ROLE_ID) if _G.RP_PRIORITY_ROLE_ID else "",
             required=False, max_length=25,
         )
         self.add_item(self.role_id)
 
     async def on_submit(self, interaction: discord.Interaction):
-        global RP_PRIORITY_ROLE_ID
+        pass  # (postavke i stanje su sada po serveru: _G)
         guild = bot.get_guild(self.guild_id)
         raw = self.role_id.value.strip()
         if not raw:
-            RP_PRIORITY_ROLE_ID = None; save_settings()
+            _G.RP_PRIORITY_ROLE_ID = None; save_settings()
             await interaction.response.send_message("✅ RP priority rola uklonjena.", ephemeral=True); return
         try:
             rid = int(raw)
             role = guild.get_role(rid) if guild else None
             if role is None:
                 await interaction.response.send_message("❌ Rola nije pronađena.", ephemeral=True); return
-            RP_PRIORITY_ROLE_ID = rid; save_settings()
+            _G.RP_PRIORITY_ROLE_ID = rid; save_settings()
             await interaction.response.send_message(f"✅ RP priority rola: **{role.name}**", ephemeral=True)
         except ValueError:
             await interaction.response.send_message("❌ ID mora biti broj.", ephemeral=True)
@@ -1825,24 +1960,24 @@ class RPMonitorVCModal(discord.ui.Modal, title="🎙️ RP VC Lampice"):
         self.vc_id = discord.ui.TextInput(
             label="Voice kanal ID — prazno = isključi",
             placeholder="Desni klik na voice kanal → Kopiraj ID",
-            default=str(RP_MONITOR_VC_ID) if RP_MONITOR_VC_ID else "",
+            default=str(_G.RP_MONITOR_VC_ID) if _G.RP_MONITOR_VC_ID else "",
             required=False, max_length=25,
         )
         self.add_item(self.vc_id)
 
     async def on_submit(self, interaction: discord.Interaction):
-        global RP_MONITOR_VC_ID
+        pass  # (postavke i stanje su sada po serveru: _G)
         guild = bot.get_guild(self.guild_id)
         raw = self.vc_id.value.strip()
         if not raw:
-            RP_MONITOR_VC_ID = None; save_settings()
+            _G.RP_MONITOR_VC_ID = None; save_settings()
             await interaction.response.send_message("✅ RP VC lampice isključene.", ephemeral=True); return
         try:
             vid = int(raw)
             vc = guild.get_channel(vid) if guild else None
             if vc is None or not isinstance(vc, discord.VoiceChannel):
                 await interaction.response.send_message("❌ Voice kanal nije pronađen.", ephemeral=True); return
-            RP_MONITOR_VC_ID = vid; save_settings()
+            _G.RP_MONITOR_VC_ID = vid; save_settings()
             await interaction.response.send_message(f"✅ RP VC lampice: **{vc.name}**  🟢 = u kanalu  🔴 = nije", ephemeral=True)
         except ValueError:
             await interaction.response.send_message("❌ ID mora biti broj.", ephemeral=True)
@@ -1910,42 +2045,42 @@ class BIZSetupModal(discord.ui.Modal, title="⚙️ Nighthawk — BIZ Konfigurac
     def __init__(self, guild_id: int):
         super().__init__()
         self.guild_id = guild_id
-        self.initial_draw = str(BIZ_DRAW_MINUTE)
+        self.initial_draw = str(_G.BIZ_DRAW_MINUTE)
         self.kanal_id = discord.ui.TextInput(
             label="Kanal ID za BIZ event",
             placeholder="Desni klik na kanal → Kopiraj ID",
-            default=str(BIZ_CHANNEL_ID) if BIZ_CHANNEL_ID != 0 else "",
+            default=str(_G.BIZ_CHANNEL_ID) if _G.BIZ_CHANNEL_ID != 0 else "",
             required=False, max_length=25,
         )
         self.vremena = discord.ui.TextInput(
             label="Start i kraj (MM MM ili HH:MM HH:MM)",
             placeholder="npr. 00:50 01:05 (ili 50 5)",
-            default=f"{BIZ_START_MINUTE} {BIZ_END_MINUTE}",
+            default=f"{_G.BIZ_START_MINUTE} {_G.BIZ_END_MINUTE}",
             required=False, max_length=20,
         )
         self.izvlacenje = discord.ui.TextInput(
             label="Izvlačenje (minuta između starta i kraja)",
             placeholder="npr. 35",
-            default=str(BIZ_DRAW_MINUTE),
+            default=str(_G.BIZ_DRAW_MINUTE),
             required=False, max_length=3,
         )
         self.slotovi = discord.ui.TextInput(
             label="Max slotova (1–100)",
             placeholder="npr. 10",
-            default=str(BIZ_MAX_SLOTS),
+            default=str(_G.BIZ_MAX_SLOTS),
             required=False, max_length=3,
         )
         self.vc_remind = discord.ui.TextInput(
             label="VC podsjetnik (minuta) — prazno = isključeno",
             placeholder="npr. 32 — prazno za isključiti",
-            default=str(BIZ_VC_REMIND_MINUTE) if BIZ_VC_REMIND_MINUTE is not None else "",
+            default=str(_G.BIZ_VC_REMIND_MINUTE) if _G.BIZ_VC_REMIND_MINUTE is not None else "",
             required=False, max_length=3,
         )
         for item in [self.kanal_id, self.vremena, self.izvlacenje, self.slotovi, self.vc_remind]:
             self.add_item(item)
 
     async def on_submit(self, interaction: discord.Interaction):
-        global BIZ_CHANNEL_ID, BIZ_START_MINUTE, BIZ_END_MINUTE, BIZ_DRAW_MINUTE, BIZ_MAX_SLOTS, BIZ_VC_REMIND_MINUTE, BIZ_HOURS
+        pass  # (postavke i stanje su sada po serveru: _G)
         guild = bot.get_guild(self.guild_id)
         errors, applied = [], []
 
@@ -1998,24 +2133,24 @@ class BIZSetupModal(discord.ui.Modal, title="⚙️ Nighthawk — BIZ Konfigurac
                                 new_duration = duration
 
                         if not errors:
-                            if biz_event_active:
+                            if _G.biz_event_active:
                                 errors.append("⚠️ Ne možeš mijenjati dok event traje.")
                             else:
                                 new_start, new_end = s, e
-                                if new_start_hour is not None and new_start_hour not in BIZ_HOURS:
-                                    if len(BIZ_HOURS) >= 2:
-                                        hours_text = ", ".join(f"{h:02d}:XX" for h in sorted(BIZ_HOURS))
+                                if new_start_hour is not None and new_start_hour not in _G.BIZ_HOURS:
+                                    if len(_G.BIZ_HOURS) >= 2:
+                                        hours_text = ", ".join(f"{h:02d}:XX" for h in sorted(_G.BIZ_HOURS))
                                         errors.append(
                                             f"❌ Već su postavljena dva BIZ sata ({hours_text}). "
                                             "Ukloni jedan preko gumba za sate pa ponovi."
                                         )
                                     else:
-                                        new_biz_hours = list(BIZ_HOURS) + [new_start_hour]
+                                        new_biz_hours = list(_G.BIZ_HOURS) + [new_start_hour]
                 except (ValueError, TypeError):
                     errors.append("❌ Neispravno vrijeme. Koristi `00:50 01:05`, `0050 0105` ili `50 5`.")
 
-        eff_start = new_start if new_start is not None else BIZ_START_MINUTE
-        eff_end   = new_end   if new_end   is not None else BIZ_END_MINUTE
+        eff_start = new_start if new_start is not None else _G.BIZ_START_MINUTE
+        eff_end   = new_end   if new_end   is not None else _G.BIZ_END_MINUTE
         eff_duration = new_duration if new_duration is not None else (eff_end - eff_start) % 60
 
         new_draw = None
@@ -2036,10 +2171,10 @@ class BIZSetupModal(discord.ui.Modal, title="⚙️ Nighthawk — BIZ Konfigurac
                             errors.append(
                                 f"❌ Izvlačenje mora biti unutar raspona :{eff_start:02d}–:{eff_end:02d}."
                             )
-                    elif biz_event_active: errors.append("⚠️ Ne možeš mijenjati dok event traje.")
+                    elif _G.biz_event_active: errors.append("⚠️ Ne možeš mijenjati dok event traje.")
                     else: new_draw = d
             except ValueError: errors.append("❌ Upiši broj.")
-        elif new_start is not None and not (0 < (BIZ_DRAW_MINUTE - eff_start) % 60 < eff_duration):
+        elif new_start is not None and not (0 < (_G.BIZ_DRAW_MINUTE - eff_start) % 60 < eff_duration):
             new_draw = (eff_start + eff_duration // 2) % 60
             draw_auto_adjusted = True
 
@@ -2049,7 +2184,7 @@ class BIZSetupModal(discord.ui.Modal, title="⚙️ Nighthawk — BIZ Konfigurac
             try:
                 sl = int(raw_sl)
                 if not (1 <= sl <= 100): errors.append("❌ Slotovi: 1–100.")
-                elif biz_event_active: errors.append("⚠️ Ne možeš mijenjati dok event traje.")
+                elif _G.biz_event_active: errors.append("⚠️ Ne možeš mijenjati dok event traje.")
                 else: new_slots = sl
             except ValueError: errors.append("❌ Upiši broj.")
 
@@ -2069,9 +2204,9 @@ class BIZSetupModal(discord.ui.Modal, title="⚙️ Nighthawk — BIZ Konfigurac
             return
 
         if new_channel_id is not None:
-            BIZ_CHANNEL_ID = new_channel_id; applied.append(f"📡 Kanal: <#{BIZ_CHANNEL_ID}>")
+            _G.BIZ_CHANNEL_ID = new_channel_id; applied.append(f"📡 Kanal: <#{_G.BIZ_CHANNEL_ID}>")
         if new_start is not None:
-            BIZ_START_MINUTE, BIZ_END_MINUTE = new_start, new_end
+            _G.BIZ_START_MINUTE, _G.BIZ_END_MINUTE = new_start, new_end
             if new_start_hour is not None:
                 end_hour = (new_start_hour * 60 + new_start + new_duration) // 60 % 24
                 applied.append(
@@ -2080,20 +2215,20 @@ class BIZSetupModal(discord.ui.Modal, title="⚙️ Nighthawk — BIZ Konfigurac
             else:
                 applied.append(f"⏰ Start/kraj: :{new_start:02d} → :{new_end:02d}")
         if new_biz_hours is not None:
-            BIZ_HOURS = new_biz_hours
-            hours_text = ", ".join(f"{h:02d}:XX" for h in sorted(BIZ_HOURS))
+            _G.BIZ_HOURS = new_biz_hours
+            hours_text = ", ".join(f"{h:02d}:XX" for h in sorted(_G.BIZ_HOURS))
             applied.append(f"📅 Sat početka dodan u BIZ raspored: {hours_text}")
         if new_draw is not None:
-            BIZ_DRAW_MINUTE = new_draw
+            _G.BIZ_DRAW_MINUTE = new_draw
             suffix = " (automatski prilagođeno rasponu)" if draw_auto_adjusted else ""
             applied.append(f"🎲 Izvlačenje: :{new_draw:02d}{suffix}")
         if new_slots is not None:
-            BIZ_MAX_SLOTS = new_slots; applied.append(f"👥 Max slotova: {new_slots}")
+            _G.BIZ_MAX_SLOTS = new_slots; applied.append(f"👥 Max slotova: {new_slots}")
         if new_vc != -1:
-            if new_vc is None and BIZ_VC_REMIND_MINUTE is not None:
-                BIZ_VC_REMIND_MINUTE = None; applied.append("🎙️ VC podsjetnik: isključen")
+            if new_vc is None and _G.BIZ_VC_REMIND_MINUTE is not None:
+                _G.BIZ_VC_REMIND_MINUTE = None; applied.append("🎙️ VC podsjetnik: isključen")
             elif new_vc is not None:
-                BIZ_VC_REMIND_MINUTE = new_vc; applied.append(f"🎙️ VC podsjetnik: :{str(new_vc).zfill(2)}")
+                _G.BIZ_VC_REMIND_MINUTE = new_vc; applied.append(f"🎙️ VC podsjetnik: :{str(new_vc).zfill(2)}")
         if applied:
             save_settings()
 
@@ -2105,7 +2240,7 @@ class BIZSetupModal(discord.ui.Modal, title="⚙️ Nighthawk — BIZ Konfigurac
 class BIZHoursModal(discord.ui.Modal, title="📅 BIZ Event — Sati (max 2 puta/dan)"):
     def __init__(self):
         super().__init__()
-        current = " ".join(str(h) for h in sorted(BIZ_HOURS)) if BIZ_HOURS else ""
+        current = " ".join(str(h) for h in sorted(_G.BIZ_HOURS)) if _G.BIZ_HOURS else ""
         self.sati = discord.ui.TextInput(
             label="Sati (24h format, razmak između, max 2)",
             placeholder="npr. 14 20 — prazno za isključiti",
@@ -2115,10 +2250,10 @@ class BIZHoursModal(discord.ui.Modal, title="📅 BIZ Event — Sati (max 2 puta
         self.add_item(self.sati)
 
     async def on_submit(self, interaction: discord.Interaction):
-        global BIZ_HOURS
+        pass  # (postavke i stanje su sada po serveru: _G)
         raw = self.sati.value.strip()
         if not raw:
-            BIZ_HOURS = []; save_settings()
+            _G.BIZ_HOURS = []; save_settings()
             await interaction.response.send_message("✅ BIZ sati obrisani — event neće se pokretati automatski.", ephemeral=True); return
         parts = raw.split()
         if len(parts) > 2:
@@ -2129,8 +2264,8 @@ class BIZHoursModal(discord.ui.Modal, title="📅 BIZ Event — Sati (max 2 puta
                 await interaction.response.send_message("❌ Sati moraju biti 0–23.", ephemeral=True); return
             if len(hours) != len(set(hours)):
                 await interaction.response.send_message("❌ Sati se ne smiju ponavljati.", ephemeral=True); return
-            BIZ_HOURS = hours; save_settings()
-            hrs = ", ".join(f"**{h:02d}:XX**" for h in sorted(BIZ_HOURS))
+            _G.BIZ_HOURS = hours; save_settings()
+            hrs = ", ".join(f"**{h:02d}:XX**" for h in sorted(_G.BIZ_HOURS))
             await interaction.response.send_message(f"✅ BIZ sati postavljeni: {hrs}", ephemeral=True)
         except ValueError:
             await interaction.response.send_message("❌ Upiši samo brojeve (npr. `14 20`).", ephemeral=True)
@@ -2142,24 +2277,24 @@ class BIZPriorityRoleModal(discord.ui.Modal, title="⭐ BIZ Priority Rola"):
         self.role_id = discord.ui.TextInput(
             label="ID priority role — prazno = ukloni",
             placeholder="Desni klik na rolu → Kopiraj ID",
-            default=str(BIZ_PRIORITY_ROLE_ID) if BIZ_PRIORITY_ROLE_ID else "",
+            default=str(_G.BIZ_PRIORITY_ROLE_ID) if _G.BIZ_PRIORITY_ROLE_ID else "",
             required=False, max_length=25,
         )
         self.add_item(self.role_id)
 
     async def on_submit(self, interaction: discord.Interaction):
-        global BIZ_PRIORITY_ROLE_ID
+        pass  # (postavke i stanje su sada po serveru: _G)
         guild = bot.get_guild(self.guild_id)
         raw = self.role_id.value.strip()
         if not raw:
-            BIZ_PRIORITY_ROLE_ID = None; save_settings()
+            _G.BIZ_PRIORITY_ROLE_ID = None; save_settings()
             await interaction.response.send_message("✅ BIZ priority rola uklonjena.", ephemeral=True); return
         try:
             rid = int(raw)
             role = guild.get_role(rid) if guild else None
             if role is None:
                 await interaction.response.send_message("❌ Rola nije pronađena.", ephemeral=True); return
-            BIZ_PRIORITY_ROLE_ID = rid; save_settings()
+            _G.BIZ_PRIORITY_ROLE_ID = rid; save_settings()
             await interaction.response.send_message(f"✅ BIZ priority rola: **{role.name}**", ephemeral=True)
         except ValueError:
             await interaction.response.send_message("❌ ID mora biti broj.", ephemeral=True)
@@ -2171,24 +2306,24 @@ class BIZMonitorVCModal(discord.ui.Modal, title="🎙️ BIZ VC Lampice"):
         self.vc_id = discord.ui.TextInput(
             label="Voice kanal ID — prazno = isključi",
             placeholder="Desni klik na voice kanal → Kopiraj ID",
-            default=str(BIZ_MONITOR_VC_ID) if BIZ_MONITOR_VC_ID else "",
+            default=str(_G.BIZ_MONITOR_VC_ID) if _G.BIZ_MONITOR_VC_ID else "",
             required=False, max_length=25,
         )
         self.add_item(self.vc_id)
 
     async def on_submit(self, interaction: discord.Interaction):
-        global BIZ_MONITOR_VC_ID
+        pass  # (postavke i stanje su sada po serveru: _G)
         guild = bot.get_guild(self.guild_id)
         raw = self.vc_id.value.strip()
         if not raw:
-            BIZ_MONITOR_VC_ID = None; save_settings()
+            _G.BIZ_MONITOR_VC_ID = None; save_settings()
             await interaction.response.send_message("✅ BIZ VC lampice isključene.", ephemeral=True); return
         try:
             vid = int(raw)
             vc = guild.get_channel(vid) if guild else None
             if vc is None or not isinstance(vc, discord.VoiceChannel):
                 await interaction.response.send_message("❌ Voice kanal nije pronađen.", ephemeral=True); return
-            BIZ_MONITOR_VC_ID = vid; save_settings()
+            _G.BIZ_MONITOR_VC_ID = vid; save_settings()
             await interaction.response.send_message(f"✅ BIZ VC lampice: **{vc.name}**  🟢 = u kanalu  🔴 = nije", ephemeral=True)
         except ValueError:
             await interaction.response.send_message("❌ ID mora biti broj.", ephemeral=True)
@@ -2234,21 +2369,21 @@ class BIZSetupView(discord.ui.View):
 @bot.tree.command(name="rp_setup", description="Interaktivni setup wizard za RP event (3x/dan).")
 @app_commands.default_permissions(administrator=True)
 async def setuprp(interaction: discord.Interaction):
-    ch = bot.get_channel(RP_CHANNEL_ID)
+    ch = bot.get_channel(_G.RP_CHANNEL_ID)
     ch_val = ch.mention if ch else "❌ Nije postavljen"
-    pr = interaction.guild.get_role(RP_PRIORITY_ROLE_ID) if RP_PRIORITY_ROLE_ID else None
+    pr = interaction.guild.get_role(_G.RP_PRIORITY_ROLE_ID) if _G.RP_PRIORITY_ROLE_ID else None
     pr_val = pr.mention if pr else "*nije postavljen*"
-    mvc = interaction.guild.get_channel(RP_MONITOR_VC_ID) if RP_MONITOR_VC_ID else None
+    mvc = interaction.guild.get_channel(_G.RP_MONITOR_VC_ID) if _G.RP_MONITOR_VC_ID else None
     mvc_val = f"**{mvc.name}**" if mvc else "*isključeno*"
-    vc_val = f":{str(RP_VC_REMIND_MINUTE).zfill(2)}" if RP_VC_REMIND_MINUTE is not None else "*isključen*"
-    hrs_val = ", ".join(f"{h:02d}:XX" for h in sorted(RP_HOURS)) if RP_HOURS else "*nije postavljeno*"
+    vc_val = f":{str(_G.RP_VC_REMIND_MINUTE).zfill(2)}" if _G.RP_VC_REMIND_MINUTE is not None else "*isključen*"
+    hrs_val = ", ".join(f"{h:02d}:XX" for h in sorted(_G.RP_HOURS)) if _G.RP_HOURS else "*nije postavljeno*"
 
     embed = NHEmbed(title="⚙️ Nighthawk — RP Setup", color=NH_CREAM,
         description="Klikni gumbe ispod za postavljanje RP eventa.")
     embed.add_field(name="📡 Kanal", value=ch_val, inline=True)
-    embed.add_field(name="⏰ Start/kraj", value=f":{str(RP_START_MINUTE).zfill(2)} → :{str(RP_END_MINUTE).zfill(2)}", inline=True)
-    embed.add_field(name="🎲 Izvlačenje", value=f":{str(RP_DRAW_MINUTE).zfill(2)}", inline=True)
-    embed.add_field(name="👥 Max slotova", value=str(RP_MAX_SLOTS), inline=True)
+    embed.add_field(name="⏰ Start/kraj", value=f":{str(_G.RP_START_MINUTE).zfill(2)} → :{str(_G.RP_END_MINUTE).zfill(2)}", inline=True)
+    embed.add_field(name="🎲 Izvlačenje", value=f":{str(_G.RP_DRAW_MINUTE).zfill(2)}", inline=True)
+    embed.add_field(name="👥 Max slotova", value=str(_G.RP_MAX_SLOTS), inline=True)
     embed.add_field(name="📅 Sati (3x/dan)", value=hrs_val, inline=True)
     embed.add_field(name="🎙️ VC podsjetnik", value=vc_val, inline=True)
     embed.add_field(name="⭐ Priority rola", value=pr_val, inline=True)
@@ -2259,21 +2394,21 @@ async def setuprp(interaction: discord.Interaction):
 @bot.tree.command(name="biz_setup", description="Interaktivni setup wizard za BIZ event (2x/dan).")
 @app_commands.default_permissions(administrator=True)
 async def setupbiz(interaction: discord.Interaction):
-    ch = bot.get_channel(BIZ_CHANNEL_ID)
+    ch = bot.get_channel(_G.BIZ_CHANNEL_ID)
     ch_val = ch.mention if ch else "❌ Nije postavljen"
-    pr = interaction.guild.get_role(BIZ_PRIORITY_ROLE_ID) if BIZ_PRIORITY_ROLE_ID else None
+    pr = interaction.guild.get_role(_G.BIZ_PRIORITY_ROLE_ID) if _G.BIZ_PRIORITY_ROLE_ID else None
     pr_val = pr.mention if pr else "*nije postavljen*"
-    mvc = interaction.guild.get_channel(BIZ_MONITOR_VC_ID) if BIZ_MONITOR_VC_ID else None
+    mvc = interaction.guild.get_channel(_G.BIZ_MONITOR_VC_ID) if _G.BIZ_MONITOR_VC_ID else None
     mvc_val = f"**{mvc.name}**" if mvc else "*isključeno*"
-    vc_val = f":{str(BIZ_VC_REMIND_MINUTE).zfill(2)}" if BIZ_VC_REMIND_MINUTE is not None else "*isključen*"
-    hrs_val = ", ".join(f"{h:02d}:XX" for h in sorted(BIZ_HOURS)) if BIZ_HOURS else "*nije postavljeno*"
+    vc_val = f":{str(_G.BIZ_VC_REMIND_MINUTE).zfill(2)}" if _G.BIZ_VC_REMIND_MINUTE is not None else "*isključen*"
+    hrs_val = ", ".join(f"{h:02d}:XX" for h in sorted(_G.BIZ_HOURS)) if _G.BIZ_HOURS else "*nije postavljeno*"
 
     embed = NHEmbed(title="⚙️ Nighthawk — BIZ Setup", color=NH_CREAM,
         description="Klikni gumbe ispod za postavljanje BIZ eventa.")
     embed.add_field(name="📡 Kanal", value=ch_val, inline=True)
     embed.add_field(name="⏰ Start/kraj", value=format_biz_time_range(), inline=True)
-    embed.add_field(name="🎲 Izvlačenje", value=f":{str(BIZ_DRAW_MINUTE).zfill(2)}", inline=True)
-    embed.add_field(name="👥 Max slotova", value=str(BIZ_MAX_SLOTS), inline=True)
+    embed.add_field(name="🎲 Izvlačenje", value=f":{str(_G.BIZ_DRAW_MINUTE).zfill(2)}", inline=True)
+    embed.add_field(name="👥 Max slotova", value=str(_G.BIZ_MAX_SLOTS), inline=True)
     embed.add_field(name="📅 Sati (2x/dan)", value=hrs_val, inline=True)
     embed.add_field(name="🎙️ VC podsjetnik", value=vc_val, inline=True)
     embed.add_field(name="⭐ Priority rola", value=pr_val, inline=True)
@@ -2284,161 +2419,161 @@ async def setupbiz(interaction: discord.Interaction):
 @bot.tree.command(name="rp_force_start", description="Ručno pokreće RP event odmah.")
 @app_commands.default_permissions(administrator=True)
 async def force_start_rp(interaction: discord.Interaction):
-    global rp_event_active, rp_join_button_locked, rp_current_participants, rp_current_event_message
-    if rp_event_active:
+    pass  # (postavke i stanje su sada po serveru: _G)
+    if _G.rp_event_active:
         await interaction.response.send_message("⚠️ RP event već traje! Koristi /rp_force_end.", ephemeral=True); return
-    if RP_CHANNEL_ID == 0:
+    if _G.RP_CHANNEL_ID == 0:
         await interaction.response.send_message("❌ RP kanal nije postavljen. Koristi /rp_setup.", ephemeral=True); return
     await interaction.response.defer(ephemeral=True)
-    rp_event_active = True
-    rp_join_button_locked = False
-    _archive_event('rp', rp_current_participants, rp_participant_names)
-    rp_current_participants = []
-    rp_participant_names.clear()
-    ch = await _get_channel(RP_CHANNEL_ID) or interaction.channel
+    _G.rp_event_active = True
+    _G.rp_join_button_locked = False
+    _archive_event('rp', _G.rp_current_participants, _G.rp_participant_names)
+    _G.rp_current_participants = []
+    _G.rp_participant_names.clear()
+    ch = await _get_channel(_G.RP_CHANNEL_ID) or interaction.channel
     embed = build_rp_embed()
     view = RPJoinButtonView()
     msg = await ch.send(embed=embed, view=view)
-    rp_current_event_message = msg
-    await ch.send(f"@everyone 🎭 **RP lista je počela! Prvih {RP_MAX_SLOTS} ulaze! 🎭**")
+    _G.rp_current_event_message = msg
+    await ch.send(f"@everyone 🎭 **RP lista je počela! Prvih {_G.RP_MAX_SLOTS} ulaze! 🎭**")
     await interaction.followup.send("✅ RP event pokrenut.", ephemeral=True)
 
     async def _auto_end_rp():
-        global rp_event_active, rp_current_participants, rp_join_button_locked, rp_last_winner_id, rp_winner_history
+        pass  # (postavke i stanje su sada po serveru: _G)
         await asyncio.sleep(900)
-        if not rp_event_active: return
-        rp_join_button_locked = True
+        if not _G.rp_event_active: return
+        _G.rp_join_button_locked = True
         await update_rp_message()
-        if not rp_current_participants:
+        if not _G.rp_current_participants:
             await ch.send("😢 Nitko nije na RP listi. Event završen.")
         else:
-            winner_id, rp_winner_history = _draw_winner(rp_current_participants, rp_winner_history, BLACKLIST_USERS)
+            winner_id, _G.rp_winner_history = _draw_winner(_G.rp_current_participants, _G.rp_winner_history, _G.BLACKLIST_USERS)
             if winner_id:
-                rp_last_winner_id = winner_id
+                _G.rp_last_winner_id = winner_id
                 w = bot.get_user(winner_id)
                 await ch.send(f"🎭🎉 **RP pobjednik: {w.mention if w else f'<@{winner_id}>'}!**")
-        rp_event_active = False
-        rp_join_button_locked = False
-        _archive_event('rp', rp_current_participants, rp_participant_names)
-        rp_current_participants = []
-        rp_participant_names.clear()
+        _G.rp_event_active = False
+        _G.rp_join_button_locked = False
+        _archive_event('rp', _G.rp_current_participants, _G.rp_participant_names)
+        _G.rp_current_participants = []
+        _G.rp_participant_names.clear()
         await _disable_rp_event_message()
     asyncio.create_task(_auto_end_rp())
 
 @bot.tree.command(name="rp_force_end", description="Zaustavlja RP event bez izvlačenja.")
 @app_commands.default_permissions(administrator=True)
 async def force_end_rp(interaction: discord.Interaction):
-    global rp_event_active, rp_current_participants, rp_join_button_locked
-    if not rp_event_active:
+    pass  # (postavke i stanje su sada po serveru: _G)
+    if not _G.rp_event_active:
         await interaction.response.send_message("❌ Nema aktivnog RP eventa.", ephemeral=True); return
     await interaction.response.defer(ephemeral=True)
-    rp_event_active = False
-    rp_join_button_locked = False
-    _archive_event('rp', rp_current_participants, rp_participant_names)
-    rp_current_participants = []
-    rp_participant_names.clear()
+    _G.rp_event_active = False
+    _G.rp_join_button_locked = False
+    _archive_event('rp', _G.rp_current_participants, _G.rp_participant_names)
+    _G.rp_current_participants = []
+    _G.rp_participant_names.clear()
     await _disable_rp_event_message()
     await interaction.followup.send("⏹️ RP event force-stopan.", ephemeral=True)
 
 @bot.tree.command(name="biz_force_start", description="Ručno pokreće BIZ event odmah.")
 @app_commands.default_permissions(administrator=True)
 async def force_start_biz(interaction: discord.Interaction):
-    global biz_event_active, biz_join_button_locked, biz_current_participants, biz_current_event_message
-    if biz_event_active:
+    pass  # (postavke i stanje su sada po serveru: _G)
+    if _G.biz_event_active:
         await interaction.response.send_message("⚠️ BIZ event već traje! Koristi /biz_force_end.", ephemeral=True); return
-    if BIZ_CHANNEL_ID == 0:
+    if _G.BIZ_CHANNEL_ID == 0:
         await interaction.response.send_message("❌ BIZ kanal nije postavljen. Koristi /biz_setup.", ephemeral=True); return
     await interaction.response.defer(ephemeral=True)
-    biz_event_active = True
-    biz_join_button_locked = False
-    _archive_event('biz', biz_current_participants, biz_participant_names)
-    biz_current_participants = []
-    biz_participant_names.clear()
-    ch = await _get_channel(BIZ_CHANNEL_ID) or interaction.channel
+    _G.biz_event_active = True
+    _G.biz_join_button_locked = False
+    _archive_event('biz', _G.biz_current_participants, _G.biz_participant_names)
+    _G.biz_current_participants = []
+    _G.biz_participant_names.clear()
+    ch = await _get_channel(_G.BIZ_CHANNEL_ID) or interaction.channel
     embed = build_biz_embed()
     view = BIZJoinButtonView()
     msg = await ch.send(embed=embed, view=view)
-    biz_current_event_message = msg
-    await ch.send(f"@everyone 💼 **BIZ lista je počela! Prvih {BIZ_MAX_SLOTS} ulaze! 💼**")
+    _G.biz_current_event_message = msg
+    await ch.send(f"@everyone 💼 **BIZ lista je počela! Prvih {_G.BIZ_MAX_SLOTS} ulaze! 💼**")
     await interaction.followup.send("✅ BIZ event pokrenut.", ephemeral=True)
 
     async def _auto_end_biz():
-        global biz_event_active, biz_current_participants, biz_join_button_locked, biz_last_winner_id, biz_winner_history
+        pass  # (postavke i stanje su sada po serveru: _G)
         await asyncio.sleep(900)
-        if not biz_event_active: return
-        biz_join_button_locked = True
+        if not _G.biz_event_active: return
+        _G.biz_join_button_locked = True
         await update_biz_message()
-        if not biz_current_participants:
+        if not _G.biz_current_participants:
             await ch.send("😢 Nitko nije na BIZ listi. Event završen.")
         else:
-            winner_id, biz_winner_history = _draw_winner(biz_current_participants, biz_winner_history, BLACKLIST_USERS)
+            winner_id, _G.biz_winner_history = _draw_winner(_G.biz_current_participants, _G.biz_winner_history, _G.BLACKLIST_USERS)
             if winner_id:
-                biz_last_winner_id = winner_id
+                _G.biz_last_winner_id = winner_id
                 w = bot.get_user(winner_id)
                 await ch.send(f"💼🎉 **BIZ pobjednik: {w.mention if w else f'<@{winner_id}>'}!**")
-        biz_event_active = False
-        biz_join_button_locked = False
-        _archive_event('biz', biz_current_participants, biz_participant_names)
-        biz_current_participants = []
-        biz_participant_names.clear()
+        _G.biz_event_active = False
+        _G.biz_join_button_locked = False
+        _archive_event('biz', _G.biz_current_participants, _G.biz_participant_names)
+        _G.biz_current_participants = []
+        _G.biz_participant_names.clear()
         await _disable_biz_event_message()
     asyncio.create_task(_auto_end_biz())
 
 @bot.tree.command(name="biz_force_end", description="Zaustavlja BIZ event bez izvlačenja.")
 @app_commands.default_permissions(administrator=True)
 async def force_end_biz(interaction: discord.Interaction):
-    global biz_event_active, biz_current_participants, biz_join_button_locked
-    if not biz_event_active:
+    pass  # (postavke i stanje su sada po serveru: _G)
+    if not _G.biz_event_active:
         await interaction.response.send_message("❌ Nema aktivnog BIZ eventa.", ephemeral=True); return
     await interaction.response.defer(ephemeral=True)
-    biz_event_active = False
-    biz_join_button_locked = False
-    _archive_event('biz', biz_current_participants, biz_participant_names)
-    biz_current_participants = []
-    biz_participant_names.clear()
+    _G.biz_event_active = False
+    _G.biz_join_button_locked = False
+    _archive_event('biz', _G.biz_current_participants, _G.biz_participant_names)
+    _G.biz_current_participants = []
+    _G.biz_participant_names.clear()
     await _disable_biz_event_message()
     await interaction.followup.send("⏹️ BIZ event force-stopan.", ephemeral=True)
 
 @bot.tree.command(name="rp_reroll", description="Bira novog RP pobjednika — lista ostaje ista.")
 @app_commands.default_permissions(administrator=True)
 async def reroll_rp(interaction: discord.Interaction):
-    global rp_last_winner_id, rp_winner_history
-    if not rp_current_participants:
+    pass  # (postavke i stanje su sada po serveru: _G)
+    if not _G.rp_current_participants:
         await interaction.response.send_message("😢 RP lista je prazna.", ephemeral=True); return
-    winner_id, rp_winner_history = _draw_winner(rp_current_participants, rp_winner_history, BLACKLIST_USERS)
+    winner_id, _G.rp_winner_history = _draw_winner(_G.rp_current_participants, _G.rp_winner_history, _G.BLACKLIST_USERS)
     if winner_id is None:
         await interaction.response.send_message("⚠️ Nitko nije prihvatljiv.", ephemeral=True); return
-    rp_last_winner_id = winner_id
+    _G.rp_last_winner_id = winner_id
     w = bot.get_user(winner_id)
     wm = w.mention if w else f"<@{winner_id}>"
     await interaction.response.send_message(f"✅ RP reroll — pobjednik: {wm}", ephemeral=True)
-    ch = bot.get_channel(RP_CHANNEL_ID)
+    ch = bot.get_channel(_G.RP_CHANNEL_ID)
     if ch: await ch.send(f"🔁 **RP REROLL!** Novi pobjednik: {wm} 🎭🎉")
 
 @bot.tree.command(name="biz_reroll", description="Bira novog BIZ pobjednika — lista ostaje ista.")
 @app_commands.default_permissions(administrator=True)
 async def reroll_biz(interaction: discord.Interaction):
-    global biz_last_winner_id, biz_winner_history
-    if not biz_current_participants:
+    pass  # (postavke i stanje su sada po serveru: _G)
+    if not _G.biz_current_participants:
         await interaction.response.send_message("😢 BIZ lista je prazna.", ephemeral=True); return
-    winner_id, biz_winner_history = _draw_winner(biz_current_participants, biz_winner_history, BLACKLIST_USERS)
+    winner_id, _G.biz_winner_history = _draw_winner(_G.biz_current_participants, _G.biz_winner_history, _G.BLACKLIST_USERS)
     if winner_id is None:
         await interaction.response.send_message("⚠️ Nitko nije prihvatljiv.", ephemeral=True); return
-    biz_last_winner_id = winner_id
+    _G.biz_last_winner_id = winner_id
     w = bot.get_user(winner_id)
     wm = w.mention if w else f"<@{winner_id}>"
     await interaction.response.send_message(f"✅ BIZ reroll — pobjednik: {wm}", ephemeral=True)
-    ch = bot.get_channel(BIZ_CHANNEL_ID)
+    ch = bot.get_channel(_G.BIZ_CHANNEL_ID)
     if ch: await ch.send(f"🔁 **BIZ REROLL!** Novi pobjednik: {wm} 💼🎉")
 
 @bot.tree.command(name="rp_winner", description="Ponovo objavljuje zadnjeg RP pobjednika.")
 @app_commands.default_permissions(administrator=True)
 async def winner_rp(interaction: discord.Interaction):
-    if rp_last_winner_id is None:
+    if _G.rp_last_winner_id is None:
         await interaction.response.send_message("❌ Nema zabilježenog RP pobjednika.", ephemeral=True); return
-    w = bot.get_user(rp_last_winner_id)
-    wm = w.mention if w else f"<@{rp_last_winner_id}>"
-    ch = bot.get_channel(RP_CHANNEL_ID)
+    w = bot.get_user(_G.rp_last_winner_id)
+    wm = w.mention if w else f"<@{_G.rp_last_winner_id}>"
+    ch = bot.get_channel(_G.RP_CHANNEL_ID)
     if not ch:
         await interaction.response.send_message("❌ RP kanal nije pronađen.", ephemeral=True); return
     await interaction.response.send_message(f"✅ Objavljeno: {wm}", ephemeral=True)
@@ -2447,11 +2582,11 @@ async def winner_rp(interaction: discord.Interaction):
 @bot.tree.command(name="biz_winner", description="Ponovo objavljuje zadnjeg BIZ pobjednika.")
 @app_commands.default_permissions(administrator=True)
 async def winner_biz(interaction: discord.Interaction):
-    if biz_last_winner_id is None:
+    if _G.biz_last_winner_id is None:
         await interaction.response.send_message("❌ Nema zabilježenog BIZ pobjednika.", ephemeral=True); return
-    w = bot.get_user(biz_last_winner_id)
-    wm = w.mention if w else f"<@{biz_last_winner_id}>"
-    ch = bot.get_channel(BIZ_CHANNEL_ID)
+    w = bot.get_user(_G.biz_last_winner_id)
+    wm = w.mention if w else f"<@{_G.biz_last_winner_id}>"
+    ch = bot.get_channel(_G.BIZ_CHANNEL_ID)
     if not ch:
         await interaction.response.send_message("❌ BIZ kanal nije pronađen.", ephemeral=True); return
     await interaction.response.send_message(f"✅ Objavljeno: {wm}", ephemeral=True)
@@ -2460,11 +2595,11 @@ async def winner_biz(interaction: discord.Interaction):
 @bot.tree.command(name="rp_history", description="Zadnjih 5 RP pobjednika.")
 @app_commands.default_permissions(administrator=True)
 async def history_rp(interaction: discord.Interaction):
-    if not rp_winner_history:
+    if not _G.rp_winner_history:
         await interaction.response.send_message("ℹ️ Nema RP pobjednika od pokretanja bota.", ephemeral=True); return
     embed = NHEmbed(title="🏆 RP — Zadnjih 5 pobjednika", color=NH_CREAM)
     lines = []
-    for i, entry in enumerate(reversed(rp_winner_history), 1):
+    for i, entry in enumerate(reversed(_G.rp_winner_history), 1):
         u = bot.get_user(entry["id"])
         name = u.display_name if u else f"ID {entry['id']}"
         lines.append(f"`{i}.` **{name}** — {entry['time']}")
@@ -2474,11 +2609,11 @@ async def history_rp(interaction: discord.Interaction):
 @bot.tree.command(name="biz_history", description="Zadnjih 5 BIZ pobjednika.")
 @app_commands.default_permissions(administrator=True)
 async def history_biz(interaction: discord.Interaction):
-    if not biz_winner_history:
+    if not _G.biz_winner_history:
         await interaction.response.send_message("ℹ️ Nema BIZ pobjednika od pokretanja bota.", ephemeral=True); return
     embed = NHEmbed(title="🏆 BIZ — Zadnjih 5 pobjednika", color=NH_CREAM)
     lines = []
-    for i, entry in enumerate(reversed(biz_winner_history), 1):
+    for i, entry in enumerate(reversed(_G.biz_winner_history), 1):
         u = bot.get_user(entry["id"])
         name = u.display_name if u else f"ID {entry['id']}"
         lines.append(f"`{i}.` **{name}** — {entry['time']}")
@@ -2489,34 +2624,34 @@ async def history_biz(interaction: discord.Interaction):
 @app_commands.describe(member="Korisnik kojeg dodaješ")
 @app_commands.default_permissions(administrator=True)
 async def add_rp(interaction: discord.Interaction, member: discord.Member):
-    global rp_current_participants
-    if not rp_event_active:
+    pass  # (postavke i stanje su sada po serveru: _G)
+    if not _G.rp_event_active:
         await interaction.response.send_message("❌ Nema aktivnog RP eventa.", ephemeral=True); return
-    if rp_join_button_locked:
+    if _G.rp_join_button_locked:
         await interaction.response.send_message("🔒 Lista je zaključana.", ephemeral=True); return
-    if member.id in BAN_USERS:
+    if member.id in _G.BAN_USERS:
         await interaction.response.send_message(f"🚫 **{member.display_name}** je baniran/a.", ephemeral=True); return
-    if member.id in rp_current_participants:
+    if member.id in _G.rp_current_participants:
         await interaction.response.send_message(f"⚠️ **{member.display_name}** već je na RP listi.", ephemeral=True); return
     guild = interaction.guild
     m = guild.get_member(member.id) if guild else None
-    has_priority = bool(RP_PRIORITY_ROLE_ID and m and any(r.id == RP_PRIORITY_ROLE_ID for r in m.roles))
-    if len(rp_current_participants) >= RP_MAX_SLOTS:
+    has_priority = bool(_G.RP_PRIORITY_ROLE_ID and m and any(r.id == _G.RP_PRIORITY_ROLE_ID for r in m.roles))
+    if len(_G.rp_current_participants) >= _G.RP_MAX_SLOTS:
         if has_priority:
-            bumped = _priority_bump(guild, rp_current_participants, RP_PRIORITY_ROLE_ID, member.id)
+            bumped = _priority_bump(guild, _G.rp_current_participants, _G.RP_PRIORITY_ROLE_ID, member.id)
             if bumped is None:
                 await interaction.response.send_message("❌ Lista puna, svi imaju priority rol.", ephemeral=True); return
-            rp_current_participants.remove(bumped)
-            rp_current_participants.append(member.id)
-            rp_participant_names[member.id] = member.display_name
+            _G.rp_current_participants.remove(bumped)
+            _G.rp_current_participants.append(member.id)
+            _G.rp_participant_names[member.id] = member.display_name
             bm = guild.get_member(bumped) if guild else None
             bn = bm.display_name if bm else f"<@{bumped}>"
             await interaction.response.send_message(f"⭐ **{member.display_name}** dodan! **{bn}** izbačen.", ephemeral=True)
             await update_rp_message(); return
         else:
-            await interaction.response.send_message(f"❌ RP lista je puna ({RP_MAX_SLOTS}/{RP_MAX_SLOTS}).", ephemeral=True); return
-    rp_current_participants.append(member.id)
-    rp_participant_names[member.id] = member.display_name
+            await interaction.response.send_message(f"❌ RP lista je puna ({_G.RP_MAX_SLOTS}/{_G.RP_MAX_SLOTS}).", ephemeral=True); return
+    _G.rp_current_participants.append(member.id)
+    _G.rp_participant_names[member.id] = member.display_name
     prefix = "⭐ " if has_priority else ""
     await interaction.response.send_message(f"✅ **{prefix}{member.display_name}** dodan na RP listu!", ephemeral=True)
     await update_rp_message()
@@ -2525,12 +2660,12 @@ async def add_rp(interaction: discord.Interaction, member: discord.Member):
 @app_commands.describe(member="Korisnik kojeg makneš")
 @app_commands.default_permissions(administrator=True)
 async def kick_rp(interaction: discord.Interaction, member: discord.Member):
-    global rp_current_participants
-    if not rp_event_active:
+    pass  # (postavke i stanje su sada po serveru: _G)
+    if not _G.rp_event_active:
         await interaction.response.send_message("❌ Nema aktivnog RP eventa.", ephemeral=True); return
-    if member.id not in rp_current_participants:
+    if member.id not in _G.rp_current_participants:
         await interaction.response.send_message(f"⚠️ **{member.display_name}** nije na RP listi.", ephemeral=True); return
-    rp_current_participants.remove(member.id)
+    _G.rp_current_participants.remove(member.id)
     await interaction.response.send_message(f"✅ **{member.display_name}** maknut/a s RP liste.", ephemeral=True)
     await update_rp_message()
 
@@ -2538,34 +2673,34 @@ async def kick_rp(interaction: discord.Interaction, member: discord.Member):
 @app_commands.describe(member="Korisnik kojeg dodaješ")
 @app_commands.default_permissions(administrator=True)
 async def add_biz(interaction: discord.Interaction, member: discord.Member):
-    global biz_current_participants
-    if not biz_event_active:
+    pass  # (postavke i stanje su sada po serveru: _G)
+    if not _G.biz_event_active:
         await interaction.response.send_message("❌ Nema aktivnog BIZ eventa.", ephemeral=True); return
-    if biz_join_button_locked:
+    if _G.biz_join_button_locked:
         await interaction.response.send_message("🔒 Lista je zaključana.", ephemeral=True); return
-    if member.id in BAN_USERS:
+    if member.id in _G.BAN_USERS:
         await interaction.response.send_message(f"🚫 **{member.display_name}** je baniran/a.", ephemeral=True); return
-    if member.id in biz_current_participants:
+    if member.id in _G.biz_current_participants:
         await interaction.response.send_message(f"⚠️ **{member.display_name}** već je na BIZ listi.", ephemeral=True); return
     guild = interaction.guild
     m = guild.get_member(member.id) if guild else None
-    has_priority = bool(BIZ_PRIORITY_ROLE_ID and m and any(r.id == BIZ_PRIORITY_ROLE_ID for r in m.roles))
-    if len(biz_current_participants) >= BIZ_MAX_SLOTS:
+    has_priority = bool(_G.BIZ_PRIORITY_ROLE_ID and m and any(r.id == _G.BIZ_PRIORITY_ROLE_ID for r in m.roles))
+    if len(_G.biz_current_participants) >= _G.BIZ_MAX_SLOTS:
         if has_priority:
-            bumped = _priority_bump(guild, biz_current_participants, BIZ_PRIORITY_ROLE_ID, member.id)
+            bumped = _priority_bump(guild, _G.biz_current_participants, _G.BIZ_PRIORITY_ROLE_ID, member.id)
             if bumped is None:
                 await interaction.response.send_message("❌ Lista puna, svi imaju priority rol.", ephemeral=True); return
-            biz_current_participants.remove(bumped)
-            biz_current_participants.append(member.id)
-            biz_participant_names[member.id] = member.display_name
+            _G.biz_current_participants.remove(bumped)
+            _G.biz_current_participants.append(member.id)
+            _G.biz_participant_names[member.id] = member.display_name
             bm = guild.get_member(bumped) if guild else None
             bn = bm.display_name if bm else f"<@{bumped}>"
             await interaction.response.send_message(f"⭐ **{member.display_name}** dodan! **{bn}** izbačen.", ephemeral=True)
             await update_biz_message(); return
         else:
-            await interaction.response.send_message(f"❌ BIZ lista je puna ({BIZ_MAX_SLOTS}/{BIZ_MAX_SLOTS}).", ephemeral=True); return
-    biz_current_participants.append(member.id)
-    biz_participant_names[member.id] = member.display_name
+            await interaction.response.send_message(f"❌ BIZ lista je puna ({_G.BIZ_MAX_SLOTS}/{_G.BIZ_MAX_SLOTS}).", ephemeral=True); return
+    _G.biz_current_participants.append(member.id)
+    _G.biz_participant_names[member.id] = member.display_name
     prefix = "⭐ " if has_priority else ""
     await interaction.response.send_message(f"✅ **{prefix}{member.display_name}** dodan na BIZ listu!", ephemeral=True)
     await update_biz_message()
@@ -2574,23 +2709,23 @@ async def add_biz(interaction: discord.Interaction, member: discord.Member):
 @app_commands.describe(member="Korisnik kojeg makneš")
 @app_commands.default_permissions(administrator=True)
 async def kick_biz(interaction: discord.Interaction, member: discord.Member):
-    global biz_current_participants
-    if not biz_event_active:
+    pass  # (postavke i stanje su sada po serveru: _G)
+    if not _G.biz_event_active:
         await interaction.response.send_message("❌ Nema aktivnog BIZ eventa.", ephemeral=True); return
-    if member.id not in biz_current_participants:
+    if member.id not in _G.biz_current_participants:
         await interaction.response.send_message(f"⚠️ **{member.display_name}** nije na BIZ listi.", ephemeral=True); return
-    biz_current_participants.remove(member.id)
+    _G.biz_current_participants.remove(member.id)
     await interaction.response.send_message(f"✅ **{member.display_name}** maknut/a s BIZ liste.", ephemeral=True)
     await update_biz_message()
 
 @bot.tree.command(name="rp_blokira_inf", description="Uključi/isključi: kad je RP lista aktivan sat, INF lista se ne pokreće.")
 @app_commands.default_permissions(administrator=True)
 async def rp_blokira_inf(interaction: discord.Interaction):
-    global RP_BLOCKS_INF
-    RP_BLOCKS_INF = not RP_BLOCKS_INF
+    pass  # (postavke i stanje su sada po serveru: _G)
+    _G.RP_BLOCKS_INF = not _G.RP_BLOCKS_INF
     save_settings()
-    if RP_BLOCKS_INF:
-        hrs = ", ".join(f"{h:02d}:XX" for h in sorted(RP_HOURS)) if RP_HOURS else "*nema postavljenih sati*"
+    if _G.RP_BLOCKS_INF:
+        hrs = ", ".join(f"{h:02d}:XX" for h in sorted(_G.RP_HOURS)) if _G.RP_HOURS else "*nema postavljenih sati*"
         await interaction.response.send_message(
             f"✅ **RP blokira INF: UKLJUČENO**\n"
             f"U satima kad ide RP lista ({hrs}), INF lista se **neće** pokrenuti.",
@@ -2606,27 +2741,27 @@ async def rp_blokira_inf(interaction: discord.Interaction):
 @bot.tree.command(name="rp_remind", description="Ručno šalje podsjetnik za RP event.")
 @app_commands.default_permissions(administrator=True)
 async def remind_rp(interaction: discord.Interaction):
-    ch = bot.get_channel(RP_CHANNEL_ID)
+    ch = bot.get_channel(_G.RP_CHANNEL_ID)
     if not ch:
         await interaction.response.send_message("❌ RP kanal nije pronađen.", ephemeral=True); return
     await interaction.response.send_message("✅ Podsjetnik poslan.", ephemeral=True)
-    await ch.send(f"⏳ **RP lista počinje za malo — :{str(RP_START_MINUTE).zfill(2)}! Budite spremni! 🎭**")
+    await ch.send(f"⏳ **RP lista počinje za malo — :{str(_G.RP_START_MINUTE).zfill(2)}! Budite spremni! 🎭**")
 
 @bot.tree.command(name="biz_remind", description="Ručno šalje podsjetnik za BIZ event.")
 @app_commands.default_permissions(administrator=True)
 async def remind_biz(interaction: discord.Interaction):
-    ch = bot.get_channel(BIZ_CHANNEL_ID)
+    ch = bot.get_channel(_G.BIZ_CHANNEL_ID)
     if not ch:
         await interaction.response.send_message("❌ BIZ kanal nije pronađen.", ephemeral=True); return
     await interaction.response.send_message("✅ Podsjetnik poslan.", ephemeral=True)
-    await ch.send(f"⏳ **BIZ lista počinje za malo — :{str(BIZ_START_MINUTE).zfill(2)}! Budite spremni! 💼**")
+    await ch.send(f"⏳ **BIZ lista počinje za malo — :{str(_G.BIZ_START_MINUTE).zfill(2)}! Budite spremni! 💼**")
 
 @bot.tree.command(name="rp_vc_remind", description="Odmah šalje DM svima na RP listi.")
 @app_commands.default_permissions(administrator=True)
 async def vc_remind_rp(interaction: discord.Interaction):
-    if not rp_event_active:
+    if not _G.rp_event_active:
         await interaction.response.send_message("❌ Nema aktivnog RP eventa.", ephemeral=True); return
-    if not rp_current_participants:
+    if not _G.rp_current_participants:
         await interaction.response.send_message("😢 Nitko nije na RP listi.", ephemeral=True); return
     await interaction.response.defer(ephemeral=True)
     sent, failed = await send_rp_vc_reminders()
@@ -2635,9 +2770,9 @@ async def vc_remind_rp(interaction: discord.Interaction):
 @bot.tree.command(name="biz_vc_remind", description="Odmah šalje DM svima na BIZ listi.")
 @app_commands.default_permissions(administrator=True)
 async def vc_remind_biz(interaction: discord.Interaction):
-    if not biz_event_active:
+    if not _G.biz_event_active:
         await interaction.response.send_message("❌ Nema aktivnog BIZ eventa.", ephemeral=True); return
-    if not biz_current_participants:
+    if not _G.biz_current_participants:
         await interaction.response.send_message("😢 Nitko nije na BIZ listi.", ephemeral=True); return
     await interaction.response.defer(ephemeral=True)
     sent, failed = await send_biz_vc_reminders()
@@ -2647,14 +2782,14 @@ async def vc_remind_biz(interaction: discord.Interaction):
 @app_commands.default_permissions(administrator=True)
 async def status_rp(interaction: discord.Interaction):
     now = datetime.now(TIMEZONE)
-    hrs_val = ", ".join(f"{h:02d}:XX" for h in sorted(RP_HOURS)) if RP_HOURS else "*nije postavljeno*"
-    if not rp_event_active:
+    hrs_val = ", ".join(f"{h:02d}:XX" for h in sorted(_G.RP_HOURS)) if _G.RP_HOURS else "*nije postavljeno*"
+    if not _G.rp_event_active:
         desc = f"**📭 RP event nije aktivan**\nZakazani sati: {hrs_val}\nKoristi `/rp_force_start` za ručni start."
         color = NH_GREY
     else:
-        lock = "🔒 Zaključan" if rp_join_button_locked else f"🔓 Otvoren — zatvara se u :{str(RP_END_MINUTE).zfill(2)}"
-        names = "\n".join(f"{i}. {bot.get_user(uid).display_name if bot.get_user(uid) else f'<@{uid}>'}" for i, uid in enumerate(rp_current_participants, 1)) or "*Nitko*"
-        desc = f"**🎭 RP event AKTIVAN**\n**Status:** {lock}\n**Sudionici:** {len(rp_current_participants)}/{RP_MAX_SLOTS}\n\n{names}"
+        lock = "🔒 Zaključan" if _G.rp_join_button_locked else f"🔓 Otvoren — zatvara se u :{str(_G.RP_END_MINUTE).zfill(2)}"
+        names = "\n".join(f"{i}. {bot.get_user(uid).display_name if bot.get_user(uid) else f'<@{uid}>'}" for i, uid in enumerate(_G.rp_current_participants, 1)) or "*Nitko*"
+        desc = f"**🎭 RP event AKTIVAN**\n**Status:** {lock}\n**Sudionici:** {len(_G.rp_current_participants)}/{_G.RP_MAX_SLOTS}\n\n{names}"
         color = NH_CREAM
     embed = NHEmbed(title="📊 RP Event Status", description=desc, color=color)
     embed.set_footer(text=f"{now.strftime('%H:%M')} · Zakazani sati: {hrs_val}")
@@ -2664,14 +2799,14 @@ async def status_rp(interaction: discord.Interaction):
 @app_commands.default_permissions(administrator=True)
 async def status_biz(interaction: discord.Interaction):
     now = datetime.now(TIMEZONE)
-    hrs_val = ", ".join(f"{h:02d}:XX" for h in sorted(BIZ_HOURS)) if BIZ_HOURS else "*nije postavljeno*"
-    if not biz_event_active:
+    hrs_val = ", ".join(f"{h:02d}:XX" for h in sorted(_G.BIZ_HOURS)) if _G.BIZ_HOURS else "*nije postavljeno*"
+    if not _G.biz_event_active:
         desc = f"**📭 BIZ event nije aktivan**\nZakazani sati: {hrs_val}\nKoristi `/biz_force_start` za ručni start."
         color = NH_GREY
     else:
-        lock = "🔒 Zaključan" if biz_join_button_locked else f"🔓 Otvoren — zatvara se u :{str(BIZ_END_MINUTE).zfill(2)}"
-        names = "\n".join(f"{i}. {bot.get_user(uid).display_name if bot.get_user(uid) else f'<@{uid}>'}" for i, uid in enumerate(biz_current_participants, 1)) or "*Nitko*"
-        desc = f"**💼 BIZ event AKTIVAN**\n**Status:** {lock}\n**Sudionici:** {len(biz_current_participants)}/{BIZ_MAX_SLOTS}\n\n{names}"
+        lock = "🔒 Zaključan" if _G.biz_join_button_locked else f"🔓 Otvoren — zatvara se u :{str(_G.BIZ_END_MINUTE).zfill(2)}"
+        names = "\n".join(f"{i}. {bot.get_user(uid).display_name if bot.get_user(uid) else f'<@{uid}>'}" for i, uid in enumerate(_G.biz_current_participants, 1)) or "*Nitko*"
+        desc = f"**💼 BIZ event AKTIVAN**\n**Status:** {lock}\n**Sudionici:** {len(_G.biz_current_participants)}/{_G.BIZ_MAX_SLOTS}\n\n{names}"
         color = NH_CREAM
     embed = NHEmbed(title="📊 BIZ Event Status", description=desc, color=color)
     embed.set_footer(text=f"{now.strftime('%H:%M')} · Zakazani sati: {hrs_val}")
@@ -2685,14 +2820,29 @@ async def status_biz(interaction: discord.Interaction):
 # --- Global error handler for missing permissions ---
 @bot.tree.error
 async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    import traceback
     if isinstance(error, app_commands.MissingPermissions):
-        await interaction.response.send_message("❌ Samo admini mogu koristiti ovu komandu.", ephemeral=True)
+        msg = "❌ Samo admini mogu koristiti ovu komandu."
+    elif isinstance(error, app_commands.CommandNotFound):
+        # Komanda je ostala registrirana na Discordu iz stare verzije bota, a u kodu više ne postoji.
+        gname = interaction.guild.name if interaction.guild else 'DM'
+        print(f"❌ Nepoznata komanda /{getattr(interaction.data, 'get', lambda *_: '?')('name', '?')} na serveru {gname} "
+              f"(stara komanda na Discordu — makne se pri sljedećem sync-u).")
+        msg = "❌ Ta komanda više ne postoji. Osvježi Discord (Ctrl+R) pa upiši `/` i odaberi komandu s popisa."
     else:
-        print(f"❌ Slash command error: {error}")
-        try:
-            await interaction.response.send_message("❌ Došlo je do greške.", ephemeral=True)
-        except Exception:
-            pass
+        gname = interaction.guild.name if interaction.guild else 'DM'
+        cname = interaction.command.qualified_name if getattr(interaction, 'command', None) else '?'
+        print(f"❌ Slash command error: /{cname} na serveru {gname}: {type(error).__name__}: {error}")
+        cause = getattr(error, 'original', None) or error
+        traceback.print_exception(type(cause), cause, cause.__traceback__)
+        msg = "❌ Došlo je do greške."
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+    except Exception:
+        pass
 
 
 @bot.tree.command(name="inf_setup", description="[INF] Otvara interaktivni setup wizard za konfiguraciju bota.")
@@ -2701,21 +2851,21 @@ async def setup(interaction: discord.Interaction):
     cid = interaction.channel.id if interaction.channel else None
 
     # BIZ kanal → otvori BIZ wizard
-    if cid and cid == BIZ_CHANNEL_ID:
-        ch = bot.get_channel(BIZ_CHANNEL_ID)
+    if cid and cid == _G.BIZ_CHANNEL_ID:
+        ch = bot.get_channel(_G.BIZ_CHANNEL_ID)
         ch_val = ch.mention if ch else "❌ Nije postavljen"
-        pr = interaction.guild.get_role(BIZ_PRIORITY_ROLE_ID) if BIZ_PRIORITY_ROLE_ID else None
+        pr = interaction.guild.get_role(_G.BIZ_PRIORITY_ROLE_ID) if _G.BIZ_PRIORITY_ROLE_ID else None
         pr_val = pr.mention if pr else "*nije postavljen*"
-        mvc = interaction.guild.get_channel(BIZ_MONITOR_VC_ID) if BIZ_MONITOR_VC_ID else None
+        mvc = interaction.guild.get_channel(_G.BIZ_MONITOR_VC_ID) if _G.BIZ_MONITOR_VC_ID else None
         mvc_val = f"**{mvc.name}**" if mvc else "*isključeno*"
-        vc_val = f":{str(BIZ_VC_REMIND_MINUTE).zfill(2)}" if BIZ_VC_REMIND_MINUTE is not None else "*isključen*"
-        hrs_val = ", ".join(f"{h:02d}:XX" for h in sorted(BIZ_HOURS)) if BIZ_HOURS else "*nije postavljeno*"
+        vc_val = f":{str(_G.BIZ_VC_REMIND_MINUTE).zfill(2)}" if _G.BIZ_VC_REMIND_MINUTE is not None else "*isključen*"
+        hrs_val = ", ".join(f"{h:02d}:XX" for h in sorted(_G.BIZ_HOURS)) if _G.BIZ_HOURS else "*nije postavljeno*"
         embed = NHEmbed(title="⚙️ Nighthawk — BIZ Setup", color=NH_CREAM,
             description="Detektirano: BIZ kanal. Klikni gumbe ispod za postavljanje BIZ eventa.")
         embed.add_field(name="📡 Kanal", value=ch_val, inline=True)
         embed.add_field(name="⏰ Start/kraj", value=format_biz_time_range(), inline=True)
-        embed.add_field(name="🎲 Izvlačenje", value=f":{str(BIZ_DRAW_MINUTE).zfill(2)}", inline=True)
-        embed.add_field(name="👥 Max slotova", value=str(BIZ_MAX_SLOTS), inline=True)
+        embed.add_field(name="🎲 Izvlačenje", value=f":{str(_G.BIZ_DRAW_MINUTE).zfill(2)}", inline=True)
+        embed.add_field(name="👥 Max slotova", value=str(_G.BIZ_MAX_SLOTS), inline=True)
         embed.add_field(name="📅 Sati (2x/dan)", value=hrs_val, inline=True)
         embed.add_field(name="🎙️ VC podsjetnik", value=vc_val, inline=True)
         embed.add_field(name="⭐ Priority rola", value=pr_val, inline=True)
@@ -2725,21 +2875,21 @@ async def setup(interaction: discord.Interaction):
         return
 
     # RP kanal → otvori RP wizard
-    if cid and cid == RP_CHANNEL_ID:
-        ch = bot.get_channel(RP_CHANNEL_ID)
+    if cid and cid == _G.RP_CHANNEL_ID:
+        ch = bot.get_channel(_G.RP_CHANNEL_ID)
         ch_val = ch.mention if ch else "❌ Nije postavljen"
-        pr = interaction.guild.get_role(RP_PRIORITY_ROLE_ID) if RP_PRIORITY_ROLE_ID else None
+        pr = interaction.guild.get_role(_G.RP_PRIORITY_ROLE_ID) if _G.RP_PRIORITY_ROLE_ID else None
         pr_val = pr.mention if pr else "*nije postavljen*"
-        mvc = interaction.guild.get_channel(RP_MONITOR_VC_ID) if RP_MONITOR_VC_ID else None
+        mvc = interaction.guild.get_channel(_G.RP_MONITOR_VC_ID) if _G.RP_MONITOR_VC_ID else None
         mvc_val = f"**{mvc.name}**" if mvc else "*isključeno*"
-        vc_val = f":{str(RP_VC_REMIND_MINUTE).zfill(2)}" if RP_VC_REMIND_MINUTE is not None else "*isključen*"
-        hrs_val = ", ".join(f"{h:02d}:XX" for h in sorted(RP_HOURS)) if RP_HOURS else "*nije postavljeno*"
+        vc_val = f":{str(_G.RP_VC_REMIND_MINUTE).zfill(2)}" if _G.RP_VC_REMIND_MINUTE is not None else "*isključen*"
+        hrs_val = ", ".join(f"{h:02d}:XX" for h in sorted(_G.RP_HOURS)) if _G.RP_HOURS else "*nije postavljeno*"
         embed = NHEmbed(title="⚙️ Nighthawk — RP Setup", color=NH_CREAM,
             description="Detektirano: RP kanal. Klikni gumbe ispod za postavljanje RP eventa.")
         embed.add_field(name="📡 Kanal", value=ch_val, inline=True)
-        embed.add_field(name="⏰ Start/kraj", value=f":{str(RP_START_MINUTE).zfill(2)} → :{str(RP_END_MINUTE).zfill(2)}", inline=True)
-        embed.add_field(name="🎲 Izvlačenje", value=f":{str(RP_DRAW_MINUTE).zfill(2)}", inline=True)
-        embed.add_field(name="👥 Max slotova", value=str(RP_MAX_SLOTS), inline=True)
+        embed.add_field(name="⏰ Start/kraj", value=f":{str(_G.RP_START_MINUTE).zfill(2)} → :{str(_G.RP_END_MINUTE).zfill(2)}", inline=True)
+        embed.add_field(name="🎲 Izvlačenje", value=f":{str(_G.RP_DRAW_MINUTE).zfill(2)}", inline=True)
+        embed.add_field(name="👥 Max slotova", value=str(_G.RP_MAX_SLOTS), inline=True)
         embed.add_field(name="📅 Sati (3x/dan)", value=hrs_val, inline=True)
         embed.add_field(name="🎙️ VC podsjetnik", value=vc_val, inline=True)
         embed.add_field(name="⭐ Priority rola", value=pr_val, inline=True)
@@ -2749,17 +2899,17 @@ async def setup(interaction: discord.Interaction):
         return
 
     # Sve ostalo → INF wizard
-    channel = bot.get_channel(CHANNEL_ID)
+    channel = bot.get_channel(_G.CHANNEL_ID)
     channel_val = channel.mention if channel else "❌ Nije postavljen"
-    if PRIORITY_ROLE_ID:
-        priority_role = interaction.guild.get_role(PRIORITY_ROLE_ID)
-        priority_val = priority_role.mention if priority_role else f"ID {PRIORITY_ROLE_ID} *(nije pronađen)*"
+    if _G.PRIORITY_ROLE_ID:
+        priority_role = interaction.guild.get_role(_G.PRIORITY_ROLE_ID)
+        priority_val = priority_role.mention if priority_role else f"ID {_G.PRIORITY_ROLE_ID} *(nije pronađen)*"
     else:
         priority_val = "*nije postavljen*"
-    vc_val = f":{str(VC_REMIND_MINUTE).zfill(2)}" if VC_REMIND_MINUTE is not None else "*isključen*"
-    if inf_bot_online is True:
+    vc_val = f":{str(_G.VC_REMIND_MINUTE).zfill(2)}" if _G.VC_REMIND_MINUTE is not None else "*isključen*"
+    if _G.inf_bot_online is True:
         inf_val = "✅ Uključen"
-    elif inf_bot_online is False:
+    elif _G.inf_bot_online is False:
         inf_val = "❌ Isključen"
     else:
         inf_val = "❓ Nije postavljeno"
@@ -2776,14 +2926,14 @@ async def setup(interaction: discord.Interaction):
         color=NH_CREAM,
     )
     embed.add_field(name="📡 Kanal", value=channel_val, inline=True)
-    embed.add_field(name="⏰ Start / Kraj", value=f":{str(START_MINUTE).zfill(2)} → :{str(END_MINUTE).zfill(2)}", inline=True)
-    embed.add_field(name="🎲 Izvlačenje", value=f":{str(DRAW_MINUTE).zfill(2)}", inline=True)
-    embed.add_field(name="👥 Max slotova", value=str(MAX_SLOTS), inline=True)
+    embed.add_field(name="⏰ Start / Kraj", value=f":{str(_G.START_MINUTE).zfill(2)} → :{str(_G.END_MINUTE).zfill(2)}", inline=True)
+    embed.add_field(name="🎲 Izvlačenje", value=f":{str(_G.DRAW_MINUTE).zfill(2)}", inline=True)
+    embed.add_field(name="👥 Max slotova", value=str(_G.MAX_SLOTS), inline=True)
     embed.add_field(name="🎙️ VC podsjetnik", value=vc_val, inline=True)
     embed.add_field(name="⭐ Priority rola", value=priority_val, inline=True)
     embed.add_field(name="🔛 INF Bot", value=inf_val, inline=True)
-    embed.add_field(name="🚫 Blacklista", value=f"{len(BLACKLIST_USERS)} korisnika", inline=True)
-    embed.add_field(name="🔨 Banirani", value=f"{len(BAN_USERS)} korisnika", inline=True)
+    embed.add_field(name="🚫 Blacklista", value=f"{len(_G.BLACKLIST_USERS)} korisnika", inline=True)
+    embed.add_field(name="🔨 Banirani", value=f"{len(_G.BAN_USERS)} korisnika", inline=True)
     embed.set_footer(text="Vidljivo samo tebi • /inf_help za sve komande")
 
     view = SetupView(guild_id=interaction.guild.id, author_id=interaction.user.id)
@@ -2793,74 +2943,74 @@ async def setup(interaction: discord.Interaction):
 @bot.tree.command(name="inf_force_start", description="[INF] Ručno pokreće event odmah.")
 @app_commands.default_permissions(administrator=True)
 async def force_start(interaction: discord.Interaction):
-    global event_active, join_button_locked, current_participants, current_event_message
+    pass  # (postavke i stanje su sada po serveru: _G)
 
-    if event_active:
+    if _G.event_active:
         await interaction.response.send_message("⚠️ Event već traje! Pričekaj kraj ili koristi /inf_force_end.", ephemeral=True)
         return
 
     await interaction.response.defer(ephemeral=True)
 
-    event_active = True
-    join_button_locked = False
-    _archive_event('inf', current_participants, participant_names)
-    current_participants = []
-    participant_names.clear()
+    _G.event_active = True
+    _G.join_button_locked = False
+    _archive_event('inf', _G.current_participants, _G.participant_names)
+    _G.current_participants = []
+    _G.participant_names.clear()
 
-    ch = await _get_channel(CHANNEL_ID) or interaction.channel
+    ch = await _get_channel(_G.CHANNEL_ID) or interaction.channel
     embed = build_embed()
     view = JoinButtonView()
     msg = await _inf_send(ch, embed=embed, view=view)
-    current_event_message = msg
-    await _inf_send(ch, f"@everyone 🚨 **Inf lista je pocela imate do :{str(END_MINUTE).zfill(2)} da udete i pobjednik vozi ammo!**")
+    _G.current_event_message = msg
+    await _inf_send(ch, f"@everyone 🚨 **Inf lista je pocela imate do :{str(_G.END_MINUTE).zfill(2)} da udete i pobjednik vozi ammo!**")
 
     await interaction.followup.send("✅ Event pokrenut.", ephemeral=True)
 
     # Background: draw after 15 minutes
     async def _auto_end():
-        global event_active, current_participants, join_button_locked
+        pass  # (postavke i stanje su sada po serveru: _G)
         await asyncio.sleep(900)
-        if not event_active:
+        if not _G.event_active:
             return
-        join_button_locked = True
+        _G.join_button_locked = True
         await update_message()
         ch = interaction.channel
         guild = ch.guild if ch else None
-        if len(current_participants) == 0:
+        if len(_G.current_participants) == 0:
             await _inf_send(ch, "😢 No one joined. Event cancelled.")
         else:
             # Send final list
             name_parts = []
-            for uid in current_participants[:MAX_SLOTS]:
-                name = participant_names.get(uid)
+            for uid in _G.current_participants[:_G.MAX_SLOTS]:
+                name = _G.participant_names.get(uid)
                 if name is None:
                     member = guild.get_member(uid) if guild else None
                     name = member.display_name if member else f"<@{uid}>"
                 member = guild.get_member(uid) if guild else None
-                has_priority = PRIORITY_ROLE_ID and member and any(r.id == PRIORITY_ROLE_ID for r in member.roles)
+                has_priority = _G.PRIORITY_ROLE_ID and member and any(r.id == _G.PRIORITY_ROLE_ID for r in member.roles)
                 star = "⭐ " if has_priority else ""
                 name_parts.append(f"{star}{name}")
             await _inf_send(ch, f"**Lista je:**\n{', '.join(name_parts)}")
 
             # Draw winner
-            eligible = [uid for uid in current_participants if uid not in BLACKLIST_USERS]
+            eligible = [uid for uid in _G.current_participants if uid not in _G.BLACKLIST_USERS]
             if not eligible:
                 await _inf_send(ch, "⚠️ **No eligible participants** — all are on the blacklist.")
             else:
-                global last_winner_id
+                pass  # (postavke i stanje su sada po serveru: _G)
                 winner_id = random.choice(eligible)
-                last_winner_id = winner_id
-                winner_history.append({"id": winner_id, "time": datetime.now(TIMEZONE).strftime("%d.%m. %H:%M")})
-                if len(winner_history) > 5:
-                    winner_history.pop(0)
+                _G.last_winner_id = winner_id
+                _G.winner_history.append({"id": winner_id, "time": datetime.now(TIMEZONE).strftime("%d.%m. %H:%M")})
+                if len(_G.winner_history) > 5:
+                    _G.winner_history.pop(0)
                 winner = bot.get_user(winner_id)
                 winner_mention = winner.mention if winner else f"<@{winner_id}>"
                 await _inf_send(ch, f"🎉 **WINNER:** {winner_mention} drives the Ammo Car! 🚛")
-        event_active = False
-        join_button_locked = False
-        _archive_event('inf', current_participants, participant_names)
-        current_participants = []
-        participant_names.clear()
+        _G.event_active = False
+        _G.join_button_locked = False
+        _archive_event('inf', _G.current_participants, _G.participant_names)
+        _G.current_participants = []
+        _G.participant_names.clear()
         await _disable_event_message()
         _inf_schedule_cleanup(ch.id)
 
@@ -2870,21 +3020,21 @@ async def force_start(interaction: discord.Interaction):
 @bot.tree.command(name="inf_force_end", description="[INF] Zaustavlja trenutni event bez izvlačenja pobjednika.")
 @app_commands.default_permissions(administrator=True)
 async def force_end(interaction: discord.Interaction):
-    global event_active, current_participants, join_button_locked
+    pass  # (postavke i stanje su sada po serveru: _G)
 
-    if not event_active:
+    if not _G.event_active:
         await interaction.response.send_message("❌ Nema aktivnog eventa.", ephemeral=True)
         return
 
     await interaction.response.defer(ephemeral=True)
 
-    event_active = False
-    join_button_locked = False
-    _archive_event('inf', current_participants, participant_names)
-    current_participants = []
-    participant_names.clear()
+    _G.event_active = False
+    _G.join_button_locked = False
+    _archive_event('inf', _G.current_participants, _G.participant_names)
+    _G.current_participants = []
+    _G.participant_names.clear()
     await _disable_event_message()
-    _inf_schedule_cleanup(CHANNEL_ID)
+    _inf_schedule_cleanup(_G.CHANNEL_ID)
 
     await interaction.followup.send("⏹️ Event force-stopan.", ephemeral=True)
 
@@ -2898,18 +3048,18 @@ async def ping(interaction: discord.Interaction):
 @bot.tree.command(name="inf_remind", description="[INF] Ručno šalje podsjetnik u event kanal da lista uskoro počinje.")
 @app_commands.default_permissions(administrator=True)
 async def remind(interaction: discord.Interaction):
-    channel = bot.get_channel(CHANNEL_ID)
+    channel = bot.get_channel(_G.CHANNEL_ID)
     if not channel:
         await interaction.response.send_message("❌ Event kanal nije pronađen.", ephemeral=True)
         return
     await interaction.response.send_message("✅ Podsjetnik poslan.", ephemeral=True)
-    await channel.send(f"⏳ **INF lista počinje za malo — :{str(START_MINUTE).zfill(2)}! Budite spremni! 🚛**")
+    await channel.send(f"⏳ **INF lista počinje za malo — :{str(_G.START_MINUTE).zfill(2)}! Budite spremni! 🚛**")
 
 
 async def _inf_announce(interaction: discord.Interaction, text: str):
     """Pošalji poruku u INF kanal (ili ovaj kanal ako INF kanal nije postavljen); admin dobije jasnu grešku ako ne uspije."""
     await interaction.response.defer(ephemeral=True)
-    target = await _get_channel(CHANNEL_ID) or interaction.channel
+    target = await _get_channel(_G.CHANNEL_ID) or interaction.channel
     try:
         await target.send(text)
     except discord.Forbidden:
@@ -2925,25 +3075,25 @@ async def _inf_announce(interaction: discord.Interaction, text: str):
 @bot.tree.command(name="infon", description="[INF] Bot piše u kanal: INF bot uključen budite spremni.")
 @app_commands.default_permissions(administrator=True)
 async def infon(interaction: discord.Interaction):
-    global inf_bot_online
-    inf_bot_online = True
+    pass  # (postavke i stanje su sada po serveru: _G)
+    _G.inf_bot_online = True
     await _inf_announce(interaction, "INF bot uključen budite spremni.")
 
 
 @bot.tree.command(name="infoff", description="[INF] Bot piše u kanal: Nažalost izgubili smo neformalnu...")
 @app_commands.default_permissions(administrator=True)
 async def infoff(interaction: discord.Interaction):
-    global inf_bot_online
-    inf_bot_online = False
+    pass  # (postavke i stanje su sada po serveru: _G)
+    _G.inf_bot_online = False
     await _inf_announce(interaction, "Nažalost izgubili smo neformalnu bot neradi dok ne dobijemo neformalnu nazad")
 
 
 @bot.tree.command(name="infostatus", description="[INF] Prikazuje trenutni INF bot status u kanalu.")
 @app_commands.default_permissions(administrator=True)
 async def infostatus(interaction: discord.Interaction):
-    if inf_bot_online is True:
+    if _G.inf_bot_online is True:
         text = "✅ **INF bot status:** Uključen — budite spremni."
-    elif inf_bot_online is False:
+    elif _G.inf_bot_online is False:
         text = "❌ **INF bot status:** Isključen — nema neformalne dok ne dobijemo nazad."
     else:
         text = "❓ **INF bot status:** Status još nije postavljen. Koristi `/infon` ili `/infoff`."
@@ -2953,25 +3103,25 @@ async def infostatus(interaction: discord.Interaction):
 @bot.tree.command(name="inf_reroll", description="[INF] Bira novog pobjednika — lista ostaje ista.")
 @app_commands.default_permissions(administrator=True)
 async def reroll(interaction: discord.Interaction):
-    global last_winner_id
-    if len(current_participants) == 0:
+    pass  # (postavke i stanje su sada po serveru: _G)
+    if len(_G.current_participants) == 0:
         await interaction.response.send_message("😢 **Lista je prazna. Nema koga birati!**", ephemeral=True)
         return
 
-    eligible = [uid for uid in current_participants if uid not in BLACKLIST_USERS]
+    eligible = [uid for uid in _G.current_participants if uid not in _G.BLACKLIST_USERS]
     if not eligible:
         await interaction.response.send_message("⚠️ **Nitko nije prihvatljiv za reroll.** Svi su na blacklisti.", ephemeral=True)
         return
 
     winner_id = random.choice(eligible)
-    last_winner_id = winner_id
-    winner_history.append({"id": winner_id, "time": datetime.now(TIMEZONE).strftime("%d.%m. %H:%M")})
-    if len(winner_history) > 5:
-        winner_history.pop(0)
+    _G.last_winner_id = winner_id
+    _G.winner_history.append({"id": winner_id, "time": datetime.now(TIMEZONE).strftime("%d.%m. %H:%M")})
+    if len(_G.winner_history) > 5:
+        _G.winner_history.pop(0)
     winner = bot.get_user(winner_id)
     winner_mention = winner.mention if winner else f"<@{winner_id}>"
     await interaction.response.send_message(f"✅ Reroll izvršen — pobjednik: {winner_mention}", ephemeral=True)
-    channel = bot.get_channel(CHANNEL_ID)
+    channel = bot.get_channel(_G.CHANNEL_ID)
     if channel:
         await _inf_send(channel, f"🔁 **REROLL!** Novi vozač Ammo Cara je... {winner_mention} 🎉🚗💨")
 
@@ -2979,34 +3129,34 @@ async def reroll(interaction: discord.Interaction):
 @bot.tree.command(name="inf_add", description="[INF] Dodaj korisnika na listu dok je event aktivan.")
 @app_commands.describe(member="Korisnik kojeg dodaješ na listu")
 async def add_to_list(interaction: discord.Interaction, member: discord.Member):
-    global current_participants, join_button_locked
+    pass  # (postavke i stanje su sada po serveru: _G)
 
-    if not event_active:
+    if not _G.event_active:
         await interaction.response.send_message("❌ Nema aktivnog eventa.", ephemeral=True)
         return
 
-    if join_button_locked:
+    if _G.join_button_locked:
         await interaction.response.send_message("🔒 Lista je zaključana.", ephemeral=True)
         return
 
-    if member.id in BAN_USERS:
+    if member.id in _G.BAN_USERS:
         await interaction.response.send_message(f"🚫 **{member.display_name}** je baniran/a i ne može ući na listu.", ephemeral=True)
         return
 
-    if member.id in current_participants:
+    if member.id in _G.current_participants:
         await interaction.response.send_message(f"⚠️ **{member.display_name}** već je na listi.", ephemeral=True)
         return
 
     guild = interaction.guild
     m = guild.get_member(member.id) if guild else None
-    has_priority = bool(PRIORITY_ROLE_ID and m and any(r.id == PRIORITY_ROLE_ID for r in m.roles))
+    has_priority = bool(_G.PRIORITY_ROLE_ID and m and any(r.id == _G.PRIORITY_ROLE_ID for r in m.roles))
 
-    if len(current_participants) >= MAX_SLOTS:
+    if len(_G.current_participants) >= _G.MAX_SLOTS:
         if has_priority:
             bumped_uid = None
-            for uid in reversed(current_participants):
+            for uid in reversed(_G.current_participants):
                 bm = guild.get_member(uid) if guild else None
-                if not bm or not any(r.id == PRIORITY_ROLE_ID for r in bm.roles):
+                if not bm or not any(r.id == _G.PRIORITY_ROLE_ID for r in bm.roles):
                     bumped_uid = uid
                     break
 
@@ -3014,21 +3164,21 @@ async def add_to_list(interaction: discord.Interaction, member: discord.Member):
                 await interaction.response.send_message("❌ Lista je puna i svi imaju priority rol. Nema mjesta.", ephemeral=True)
                 return
 
-            current_participants.remove(bumped_uid)
-            current_participants.append(member.id)
-            participant_names[member.id] = member.display_name
+            _G.current_participants.remove(bumped_uid)
+            _G.current_participants.append(member.id)
+            _G.participant_names[member.id] = member.display_name
             bumped_member = guild.get_member(bumped_uid) if guild else None
-            bumped_name = bumped_member.display_name if bumped_member else participant_names.get(bumped_uid, f"<@{bumped_uid}>")
+            bumped_name = bumped_member.display_name if bumped_member else _G.participant_names.get(bumped_uid, f"<@{bumped_uid}>")
             await interaction.response.send_message(f"⭐ **{member.display_name}** dodan priority rolom! **{bumped_name}** je izbačen/a.", ephemeral=True)
             await update_message()
         else:
-            await interaction.response.send_message(f"❌ Lista je puna ({MAX_SLOTS}/{MAX_SLOTS}).", ephemeral=True)
+            await interaction.response.send_message(f"❌ Lista je puna ({_G.MAX_SLOTS}/{_G.MAX_SLOTS}).", ephemeral=True)
         return
 
-    current_participants.append(member.id)
-    participant_names[member.id] = member.display_name
+    _G.current_participants.append(member.id)
+    _G.participant_names[member.id] = member.display_name
     prefix = "⭐ " if has_priority else ""
-    await interaction.response.send_message(f"✅ **{prefix}{member.display_name}** dodan/a na listu! ({len(current_participants)}/{MAX_SLOTS})", ephemeral=True)
+    await interaction.response.send_message(f"✅ **{prefix}{member.display_name}** dodan/a na listu! ({len(_G.current_participants)}/{_G.MAX_SLOTS})", ephemeral=True)
     await update_message()
 
 
@@ -3036,15 +3186,15 @@ async def add_to_list(interaction: discord.Interaction, member: discord.Member):
 @app_commands.describe(member="Korisnik kojeg makneš s liste")
 @app_commands.default_permissions(administrator=True)
 async def kick_from_list(interaction: discord.Interaction, member: discord.Member):
-    if not event_active:
+    if not _G.event_active:
         await interaction.response.send_message("❌ Nema aktivnog eventa.", ephemeral=True)
         return
 
-    if member.id not in current_participants:
+    if member.id not in _G.current_participants:
         await interaction.response.send_message(f"⚠️ **{member.display_name}** nije na listi.", ephemeral=True)
         return
 
-    current_participants.remove(member.id)
+    _G.current_participants.remove(member.id)
     await interaction.response.send_message(f"✅ **{member.display_name}** je maknut/a s liste.", ephemeral=True)
     await update_message()
 
@@ -3053,13 +3203,13 @@ async def kick_from_list(interaction: discord.Interaction, member: discord.Membe
 @app_commands.describe(member="Korisnik kojeg baniš")
 @app_commands.default_permissions(administrator=True)
 async def ban_user(interaction: discord.Interaction, member: discord.Member):
-    if member.id in BAN_USERS:
+    if member.id in _G.BAN_USERS:
         await interaction.response.send_message(f"⚠️ **{member.display_name}** već je baniran/a.", ephemeral=True)
         return
 
-    BAN_USERS.add(member.id)
-    if member.id in current_participants:
-        current_participants.remove(member.id)
+    _G.BAN_USERS.add(member.id)
+    if member.id in _G.current_participants:
+        _G.current_participants.remove(member.id)
         await interaction.response.send_message(f"🔨 **{member.display_name}** je baniran/a i maknut/a s liste.", ephemeral=True)
         await update_message()
     else:
@@ -3070,24 +3220,24 @@ async def ban_user(interaction: discord.Interaction, member: discord.Member):
 @app_commands.describe(member="Korisnik kojem skidaš ban")
 @app_commands.default_permissions(administrator=True)
 async def unban_user(interaction: discord.Interaction, member: discord.Member):
-    if member.id not in BAN_USERS:
+    if member.id not in _G.BAN_USERS:
         await interaction.response.send_message(f"⚠️ **{member.display_name}** nije baniran/a.", ephemeral=True)
         return
 
-    BAN_USERS.discard(member.id)
+    _G.BAN_USERS.discard(member.id)
     await interaction.response.send_message(f"✅ **{member.display_name}** je unbaniran/a — može ponovo ući na listu.", ephemeral=True)
 
 
 @bot.tree.command(name="banlist", description="Prikaži sve trenutno banirane korisnike.")
 @app_commands.default_permissions(administrator=True)
 async def banlist(interaction: discord.Interaction):
-    if not BAN_USERS:
+    if not _G.BAN_USERS:
         await interaction.response.send_message("✅ Nema banirani korisnika.", ephemeral=True)
         return
 
     guild = interaction.guild
     lines = []
-    for uid in BAN_USERS:
+    for uid in _G.BAN_USERS:
         member = guild.get_member(uid) if guild else None
         name = member.display_name if member else f"<@{uid}> *(nije na serveru)*"
         lines.append(f"• {name} (`{uid}`)")
@@ -3097,7 +3247,7 @@ async def banlist(interaction: discord.Interaction):
         description="\n".join(lines),
         color=NH_RED
     )
-    embed.set_footer(text=f"{len(BAN_USERS)} korisnik(a) je baniran/a.")
+    embed.set_footer(text=f"{len(_G.BAN_USERS)} korisnik(a) je baniran/a.")
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
@@ -3105,14 +3255,14 @@ async def banlist(interaction: discord.Interaction):
 @app_commands.describe(channel="Kanal u koji bot šalje event listu")
 @app_commands.default_permissions(administrator=True)
 async def set_channel(interaction: discord.Interaction, channel: discord.TextChannel):
-    global CHANNEL_ID
+    pass  # (postavke i stanje su sada po serveru: _G)
 
-    if event_active:
+    if _G.event_active:
         await interaction.response.send_message("⚠️ Ne možeš mijenjati kanal dok event traje. Koristi `/inf_force_end` prvo.", ephemeral=True)
         return
 
-    old_id = CHANNEL_ID
-    CHANNEL_ID = channel.id
+    old_id = _G.CHANNEL_ID
+    _G.CHANNEL_ID = channel.id
     save_settings()
     old_channel = bot.get_channel(old_id)
     old_mention = old_channel.mention if old_channel else "*(nije bio postavljen)*"
@@ -3126,28 +3276,28 @@ async def set_channel(interaction: discord.Interaction, channel: discord.TextCha
 @app_commands.describe(number="Broj mjesta (1–100)")
 @app_commands.default_permissions(administrator=True)
 async def set_slots(interaction: discord.Interaction, number: int):
-    global MAX_SLOTS
+    pass  # (postavke i stanje su sada po serveru: _G)
 
     if number < 1 or number > 100:
         await interaction.response.send_message("❌ Broj mora biti između 1 i 100.", ephemeral=True)
         return
 
-    if event_active:
+    if _G.event_active:
         await interaction.response.send_message("⚠️ Ne možeš mijenjati slotove dok event traje. Koristi `/inf_force_end` prvo.", ephemeral=True)
         return
 
-    old = MAX_SLOTS
-    MAX_SLOTS = number
+    old = _G.MAX_SLOTS
+    _G.MAX_SLOTS = number
     save_settings()
-    await interaction.response.send_message(f"✅ Max slotova: **{old}** → **{MAX_SLOTS}**", ephemeral=True)
+    await interaction.response.send_message(f"✅ Max slotova: **{old}** → **{_G.MAX_SLOTS}**", ephemeral=True)
 
 
 @bot.tree.command(name="inf_set_priority_role", description="[INF] Postavi priority rolu — ti korisnici izbacuju zadnjeg bez role kad je lista puna.")
 @app_commands.describe(role="Rola s prioritetom")
 @app_commands.default_permissions(administrator=True)
 async def set_priority_role(interaction: discord.Interaction, role: discord.Role):
-    global PRIORITY_ROLE_ID
-    PRIORITY_ROLE_ID = role.id
+    pass  # (postavke i stanje su sada po serveru: _G)
+    _G.PRIORITY_ROLE_ID = role.id
     save_settings()
     await interaction.response.send_message(
         f"✅ Priority rol postavljen na **{role.name}**!\n"
@@ -3159,11 +3309,11 @@ async def set_priority_role(interaction: discord.Interaction, role: discord.Role
 @bot.tree.command(name="inf_clear_priority_role", description="[INF] Uklanja priority rolu — svi su ravnopravni.")
 @app_commands.default_permissions(administrator=True)
 async def clear_priority_role(interaction: discord.Interaction):
-    global PRIORITY_ROLE_ID
-    if not PRIORITY_ROLE_ID:
+    pass  # (postavke i stanje su sada po serveru: _G)
+    if not _G.PRIORITY_ROLE_ID:
         await interaction.response.send_message("ℹ️ Priority rol već nije postavljen.", ephemeral=True)
         return
-    PRIORITY_ROLE_ID = None
+    _G.PRIORITY_ROLE_ID = None
     save_settings()
     await interaction.response.send_message("✅ Priority rol uklonjen. Svi su ravnopravni.", ephemeral=True)
 
@@ -3172,11 +3322,11 @@ async def clear_priority_role(interaction: discord.Interaction):
 @app_commands.describe(member="Korisnik kojeg stavljaš na blacklistu")
 @app_commands.default_permissions(administrator=True)
 async def blacklist_user(interaction: discord.Interaction, member: discord.Member):
-    if member.id in BLACKLIST_USERS:
+    if member.id in _G.BLACKLIST_USERS:
         await interaction.response.send_message(f"⚠️ **{member.display_name}** već je na blacklisti.", ephemeral=True)
         return
 
-    BLACKLIST_USERS.add(member.id)
+    _G.BLACKLIST_USERS.add(member.id)
     await interaction.response.send_message(
         f"🚫 **{member.display_name}** dodan/a na blacklistu.\n"
         f"Može se prijaviti na listu, ali neće biti biran/a za Ammo Car.",
@@ -3188,24 +3338,24 @@ async def blacklist_user(interaction: discord.Interaction, member: discord.Membe
 @app_commands.describe(member="Korisnik kojeg skidaš s blackliste")
 @app_commands.default_permissions(administrator=True)
 async def unblacklist_user(interaction: discord.Interaction, member: discord.Member):
-    if member.id not in BLACKLIST_USERS:
+    if member.id not in _G.BLACKLIST_USERS:
         await interaction.response.send_message(f"⚠️ **{member.display_name}** nije na blacklisti.", ephemeral=True)
         return
 
-    BLACKLIST_USERS.discard(member.id)
+    _G.BLACKLIST_USERS.discard(member.id)
     await interaction.response.send_message(f"✅ **{member.display_name}** uklonjen/a s blackliste. Može biti biran/a za Ammo Car.", ephemeral=True)
 
 
 @bot.tree.command(name="blacklist_list", description="Prikaži sve korisnike na blacklisti.")
 @app_commands.default_permissions(administrator=True)
 async def blacklist_list(interaction: discord.Interaction):
-    if not BLACKLIST_USERS:
+    if not _G.BLACKLIST_USERS:
         await interaction.response.send_message("✅ Blacklista je prazna — svi sudionici su prihvatljivi za izvlačenje.", ephemeral=True)
         return
 
     guild = interaction.guild
     lines = []
-    for uid in BLACKLIST_USERS:
+    for uid in _G.BLACKLIST_USERS:
         member = guild.get_member(uid) if guild else None
         name = member.display_name if member else f"<@{uid}> *(nije na serveru)*"
         lines.append(f"• {name} (`{uid}`)")
@@ -3215,7 +3365,7 @@ async def blacklist_list(interaction: discord.Interaction):
         description="\n".join(lines),
         color=NH_RED
     )
-    embed.set_footer(text=f"{len(BLACKLIST_USERS)} korisnik(a) na blacklisti.")
+    embed.set_footer(text=f"{len(_G.BLACKLIST_USERS)} korisnik(a) na blacklisti.")
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
@@ -3223,8 +3373,8 @@ async def blacklist_list(interaction: discord.Interaction):
 @app_commands.describe(channel="Voice kanal za praćenje")
 @app_commands.default_permissions(administrator=True)
 async def set_monitor_vc(interaction: discord.Interaction, channel: discord.VoiceChannel):
-    global MONITOR_VC_ID
-    MONITOR_VC_ID = channel.id
+    pass  # (postavke i stanje su sada po serveru: _G)
+    _G.MONITOR_VC_ID = channel.id
     save_settings()
     await interaction.response.send_message(
         f"✅ VC praćenje postavljeno na: **{channel.name}**\nLampice 🟢/🔴 pored imena pokazuju tko je u tom VC-u.",
@@ -3235,11 +3385,11 @@ async def set_monitor_vc(interaction: discord.Interaction, channel: discord.Voic
 @bot.tree.command(name="inf_set_monitor_vc_off", description="[INF] Isključuje VC lampice s liste.")
 @app_commands.default_permissions(administrator=True)
 async def set_monitor_vc_off(interaction: discord.Interaction):
-    global MONITOR_VC_ID
-    if MONITOR_VC_ID is None:
+    pass  # (postavke i stanje su sada po serveru: _G)
+    if _G.MONITOR_VC_ID is None:
         await interaction.response.send_message("ℹ️ VC praćenje je već isključeno.", ephemeral=True)
         return
-    MONITOR_VC_ID = None
+    _G.MONITOR_VC_ID = None
     save_settings()
     await interaction.response.send_message("✅ VC praćenje isključeno — lampice više neće biti prikazane.", ephemeral=True)
 
@@ -3248,19 +3398,19 @@ async def set_monitor_vc_off(interaction: discord.Interaction):
 @app_commands.describe(minute="Minuta u kojoj se šalje DM (0–59)")
 @app_commands.default_permissions(administrator=True)
 async def set_vc_remind(interaction: discord.Interaction, minute: int):
-    global VC_REMIND_MINUTE
+    pass  # (postavke i stanje su sada po serveru: _G)
 
     if not (0 <= minute <= 59):
         await interaction.response.send_message("❌ Minuta mora biti između 0 i 59.", ephemeral=True)
         return
 
-    old = VC_REMIND_MINUTE
-    VC_REMIND_MINUTE = minute
+    old = _G.VC_REMIND_MINUTE
+    _G.VC_REMIND_MINUTE = minute
     save_settings()
     old_str = f":{str(old).zfill(2)}" if old is not None else "*(isključeno)*"
     await interaction.response.send_message(
-        f"✅ VC podsjetnik postavljen: {old_str} → :{str(VC_REMIND_MINUTE).zfill(2)}\n"
-        f"Bot će u :{str(VC_REMIND_MINUTE).zfill(2)} poslati DM svima na listi da moraju biti u INF VC do :{str(DRAW_MINUTE).zfill(2)}.",
+        f"✅ VC podsjetnik postavljen: {old_str} → :{str(_G.VC_REMIND_MINUTE).zfill(2)}\n"
+        f"Bot će u :{str(_G.VC_REMIND_MINUTE).zfill(2)} poslati DM svima na listi da moraju biti u INF VC do :{str(_G.DRAW_MINUTE).zfill(2)}.",
         ephemeral=True,
     )
 
@@ -3268,11 +3418,11 @@ async def set_vc_remind(interaction: discord.Interaction, minute: int):
 @bot.tree.command(name="inf_set_vc_remind_off", description="[INF] Isključuje automatski VC podsjetnik.")
 @app_commands.default_permissions(administrator=True)
 async def set_vc_remind_off(interaction: discord.Interaction):
-    global VC_REMIND_MINUTE
-    if VC_REMIND_MINUTE is None:
+    pass  # (postavke i stanje su sada po serveru: _G)
+    if _G.VC_REMIND_MINUTE is None:
         await interaction.response.send_message("ℹ️ VC podsjetnik već je isključen.", ephemeral=True)
         return
-    VC_REMIND_MINUTE = None
+    _G.VC_REMIND_MINUTE = None
     save_settings()
     await interaction.response.send_message("✅ VC podsjetnik isključen.", ephemeral=True)
 
@@ -3280,10 +3430,10 @@ async def set_vc_remind_off(interaction: discord.Interaction):
 @bot.tree.command(name="inf_vc_remind", description="[INF] Odmah šalje DM podsjetnik svima na listi.")
 @app_commands.default_permissions(administrator=True)
 async def vc_remind_now(interaction: discord.Interaction):
-    if not event_active:
+    if not _G.event_active:
         await interaction.response.send_message("❌ Nema aktivnog eventa.", ephemeral=True)
         return
-    if not current_participants:
+    if not _G.current_participants:
         await interaction.response.send_message("😢 Nitko nije na listi.", ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True)
@@ -3298,7 +3448,7 @@ async def vc_remind_now(interaction: discord.Interaction):
 @app_commands.describe(start="Minuta starta (0–59)", end="Minuta kraja (0–59)")
 @app_commands.default_permissions(administrator=True)
 async def set_time(interaction: discord.Interaction, start: int, end: int):
-    global START_MINUTE, END_MINUTE
+    pass  # (postavke i stanje su sada po serveru: _G)
 
     if not (0 <= start <= 59) or not (0 <= end <= 59):
         await interaction.response.send_message("❌ Minuta mora biti između 0 i 59.", ephemeral=True)
@@ -3308,19 +3458,19 @@ async def set_time(interaction: discord.Interaction, start: int, end: int):
         await interaction.response.send_message("❌ Start i end ne mogu biti isti.", ephemeral=True)
         return
 
-    if event_active:
+    if _G.event_active:
         await interaction.response.send_message("⚠️ Ne možeš mijenjati vrijeme dok event traje. Koristi `/inf_force_end` prvo.", ephemeral=True)
         return
 
-    old_start, old_end = START_MINUTE, END_MINUTE
-    START_MINUTE = start
-    END_MINUTE = end
+    old_start, old_end = _G.START_MINUTE, _G.END_MINUTE
+    _G.START_MINUTE = start
+    _G.END_MINUTE = end
     save_settings()
     await interaction.response.send_message(
         f"✅ Vrijeme updateano!\n"
-        f"**Start:** :{str(old_start).zfill(2)} → :{str(START_MINUTE).zfill(2)}\n"
-        f"**End:** :{str(old_end).zfill(2)} → :{str(END_MINUTE).zfill(2)}\n"
-        f"Svaki sat bot šalje u :{str(START_MINUTE).zfill(2)} i zaključava u :{str(END_MINUTE).zfill(2)}.",
+        f"**Start:** :{str(old_start).zfill(2)} → :{str(_G.START_MINUTE).zfill(2)}\n"
+        f"**End:** :{str(old_end).zfill(2)} → :{str(_G.END_MINUTE).zfill(2)}\n"
+        f"Svaki sat bot šalje u :{str(_G.START_MINUTE).zfill(2)} i zaključava u :{str(_G.END_MINUTE).zfill(2)}.",
         ephemeral=True,
     )
 
@@ -3329,30 +3479,30 @@ async def set_time(interaction: discord.Interaction, start: int, end: int):
 @app_commands.describe(minute="Minuta izvlačenja — mora biti između starta i kraja")
 @app_commands.default_permissions(administrator=True)
 async def set_draw(interaction: discord.Interaction, minute: int):
-    global DRAW_MINUTE
+    pass  # (postavke i stanje su sada po serveru: _G)
 
     if not (0 <= minute <= 59):
         await interaction.response.send_message("❌ Minuta mora biti između 0 i 59.", ephemeral=True)
         return
 
-    if minute >= END_MINUTE:
-        await interaction.response.send_message(f"❌ Minuta izvlačenja mora biti prije kraja (:{str(END_MINUTE).zfill(2)}). Odaberi manju minutu.", ephemeral=True)
+    if minute >= _G.END_MINUTE:
+        await interaction.response.send_message(f"❌ Minuta izvlačenja mora biti prije kraja (:{str(_G.END_MINUTE).zfill(2)}). Odaberi manju minutu.", ephemeral=True)
         return
 
-    if minute <= START_MINUTE:
-        await interaction.response.send_message(f"❌ Minuta izvlačenja mora biti nakon starta (:{str(START_MINUTE).zfill(2)}). Odaberi veću minutu.", ephemeral=True)
+    if minute <= _G.START_MINUTE:
+        await interaction.response.send_message(f"❌ Minuta izvlačenja mora biti nakon starta (:{str(_G.START_MINUTE).zfill(2)}). Odaberi veću minutu.", ephemeral=True)
         return
 
-    if event_active:
+    if _G.event_active:
         await interaction.response.send_message("⚠️ Ne možeš mijenjati vrijeme izvlačenja dok event traje. Koristi `/inf_force_end` prvo.", ephemeral=True)
         return
 
-    old = DRAW_MINUTE
-    DRAW_MINUTE = minute
+    old = _G.DRAW_MINUTE
+    _G.DRAW_MINUTE = minute
     save_settings()
     await interaction.response.send_message(
-        f"✅ Minuta izvlačenja updateana: :{str(old).zfill(2)} → :{str(DRAW_MINUTE).zfill(2)}\n"
-        f"Raspored: start :{str(START_MINUTE).zfill(2)} → izvlačenje :{str(DRAW_MINUTE).zfill(2)} → kraj :{str(END_MINUTE).zfill(2)}",
+        f"✅ Minuta izvlačenja updateana: :{str(old).zfill(2)} → :{str(_G.DRAW_MINUTE).zfill(2)}\n"
+        f"Raspored: start :{str(_G.START_MINUTE).zfill(2)} → izvlačenje :{str(_G.DRAW_MINUTE).zfill(2)} → kraj :{str(_G.END_MINUTE).zfill(2)}",
         ephemeral=True,
     )
 
@@ -3360,12 +3510,12 @@ async def set_draw(interaction: discord.Interaction, minute: int):
 @bot.tree.command(name="inf_winner", description="[INF] Ponovo objavljuje zadnjeg pobjednika u event kanalu.")
 @app_commands.default_permissions(administrator=True)
 async def winner_cmd(interaction: discord.Interaction):
-    if last_winner_id is None:
+    if _G.last_winner_id is None:
         await interaction.response.send_message("❌ Nema zabilježenog pobjednika od kad je bot pokrenut.", ephemeral=True)
         return
-    winner = bot.get_user(last_winner_id)
-    winner_mention = winner.mention if winner else f"<@{last_winner_id}>"
-    channel = bot.get_channel(CHANNEL_ID)
+    winner = bot.get_user(_G.last_winner_id)
+    winner_mention = winner.mention if winner else f"<@{_G.last_winner_id}>"
+    channel = bot.get_channel(_G.CHANNEL_ID)
     if not channel:
         await interaction.response.send_message("❌ Event kanal nije pronađen.", ephemeral=True)
         return
@@ -3376,23 +3526,23 @@ async def winner_cmd(interaction: discord.Interaction):
 @bot.tree.command(name="inf_clearwinner", description="[INF] Resetira zabilježenog pobjednika.")
 @app_commands.default_permissions(administrator=True)
 async def clearwinner(interaction: discord.Interaction):
-    global last_winner_id
-    if last_winner_id is None:
+    pass  # (postavke i stanje su sada po serveru: _G)
+    if _G.last_winner_id is None:
         await interaction.response.send_message("ℹ️ Nema zabilježenog pobjednika — već je čisto.", ephemeral=True)
         return
-    last_winner_id = None
+    _G.last_winner_id = None
     await interaction.response.send_message("✅ Zadnji pobjednik resetiran.", ephemeral=True)
 
 
 @bot.tree.command(name="inf_history", description="[INF] Prikazuje zadnjih 5 pobjednika.")
 @app_commands.default_permissions(administrator=True)
 async def history(interaction: discord.Interaction):
-    if not winner_history:
+    if not _G.winner_history:
         await interaction.response.send_message("ℹ️ Nema zabilježenih pobjednika od kad je bot pokrenut.", ephemeral=True)
         return
     embed = NHEmbed(title="🏆 Zadnjih 5 pobjednika", color=NH_CREAM)
     lines = []
-    for i, entry in enumerate(reversed(winner_history), 1):
+    for i, entry in enumerate(reversed(_G.winner_history), 1):
         user = bot.get_user(entry["id"])
         name = user.display_name if user else f"ID {entry['id']}"
         lines.append(f"`{i}.` **{name}** — {entry['time']}")
@@ -3406,22 +3556,22 @@ async def status(interaction: discord.Interaction):
     now = datetime.now(TIMEZONE)
     minute = now.minute
 
-    if not event_active:
-        mins_until = (START_MINUTE - minute) % 60
+    if not _G.event_active:
+        mins_until = (_G.START_MINUTE - minute) % 60
         desc = (
             f"**📭 No event running**\n"
-            f"Next auto-start in **{mins_until} minute(s)** (at :{str(START_MINUTE).zfill(2)})\n\n"
+            f"Next auto-start in **{mins_until} minute(s)** (at :{str(_G.START_MINUTE).zfill(2)})\n\n"
             f"Use `/inf_force_start` to start one now."
         )
         color = NH_GREY
     else:
-        mins_until_lock = (END_MINUTE - minute) % 60
-        mins_until_draw = (DRAW_MINUTE - minute) % 60
-        lock_status = "🔒 Locked" if join_button_locked else f"🔓 Open — closes in **{mins_until_lock} min**"
+        mins_until_lock = (_G.END_MINUTE - minute) % 60
+        mins_until_draw = (_G.DRAW_MINUTE - minute) % 60
+        lock_status = "🔒 Locked" if _G.join_button_locked else f"🔓 Open — closes in **{mins_until_lock} min**"
 
-        if current_participants:
+        if _G.current_participants:
             names = []
-            for i, uid in enumerate(current_participants, start=1):
+            for i, uid in enumerate(_G.current_participants, start=1):
                 user = bot.get_user(uid)
                 name = user.display_name if user else f"<@{uid}>"
                 names.append(f"{i}. {name}")
@@ -3429,15 +3579,15 @@ async def status(interaction: discord.Interaction):
         else:
             participant_list = "*No one yet*"
 
-        draw_info = f"Draw at :{str(DRAW_MINUTE).zfill(2)} (in **{mins_until_draw} min**)" if not join_button_locked else f"Draw already done (:{str(DRAW_MINUTE).zfill(2)})"
+        draw_info = f"Draw at :{str(_G.DRAW_MINUTE).zfill(2)} (in **{mins_until_draw} min**)" if not _G.join_button_locked else f"Draw already done (:{str(_G.DRAW_MINUTE).zfill(2)})"
         desc = (
             f"**🚛 Event is ACTIVE**\n"
             f"**Join window:** {lock_status}\n"
             f"**🎲 Draw:** {draw_info}\n"
-            f"**Participants:** {len(current_participants)}/{MAX_SLOTS}\n\n"
+            f"**Participants:** {len(_G.current_participants)}/{_G.MAX_SLOTS}\n\n"
             f"{participant_list}"
         )
-        color = NH_CREAM if not join_button_locked else NH_RED
+        color = NH_CREAM if not _G.join_button_locked else NH_RED
 
     embed = NHEmbed(title="📊 Ammo Car Event Status", description=desc, color=color)
     embed.set_footer(text=f"Checked at {now.strftime('%H:%M')} ({TIMEZONE})")
@@ -3448,11 +3598,11 @@ async def status(interaction: discord.Interaction):
 @app_commands.default_permissions(administrator=True)
 async def help_command(interaction: discord.Interaction):
     priority_status = "nije postavljen"
-    if PRIORITY_ROLE_ID:
-        r = interaction.guild.get_role(PRIORITY_ROLE_ID)
-        priority_status = r.name if r else f"ID {PRIORITY_ROLE_ID}"
+    if _G.PRIORITY_ROLE_ID:
+        r = interaction.guild.get_role(_G.PRIORITY_ROLE_ID)
+        priority_status = r.name if r else f"ID {_G.PRIORITY_ROLE_ID}"
 
-    vc_remind_val = f":{str(VC_REMIND_MINUTE).zfill(2)}" if VC_REMIND_MINUTE is not None else "*(isključeno)*"
+    vc_remind_val = f":{str(_G.VC_REMIND_MINUTE).zfill(2)}" if _G.VC_REMIND_MINUTE is not None else "*(isključeno)*"
 
     embed1 = NHEmbed(title="Nighthawk — INF Komande (1/2)", color=NH_CREAM)
     embed1.add_field(name="/inf_setup", value="Interaktivni wizard — postavi kanal, vremena, slotove, VC podsjetnik i priority rolu kroz formu.", inline=False)
@@ -3479,17 +3629,17 @@ async def help_command(interaction: discord.Interaction):
     embed2.add_field(name="/blacklist_user @korisnik", value="Može ući na listu ali neće biti biran za Ammo Car.", inline=False)
     embed2.add_field(name="/unblacklist_user @korisnik", value="Uklanja korisnika s blackliste.", inline=False)
     embed2.add_field(name="/blacklist_list", value="Prikaži sve na blacklisti.", inline=False)
-    embed2.add_field(name="/inf_set_time start end", value=f"Mijenja minute starta i kraja. Trenutno: :{str(START_MINUTE).zfill(2)} → :{str(END_MINUTE).zfill(2)}", inline=False)
-    embed2.add_field(name="/inf_set_draw minute", value=f"Mijenja minutu izvlačenja. Trenutno: :{str(DRAW_MINUTE).zfill(2)}", inline=False)
-    embed2.add_field(name="/inf_set_slots number", value=f"Mijenja max broj mjesta. Trenutno: {MAX_SLOTS}", inline=False)
+    embed2.add_field(name="/inf_set_time start end", value=f"Mijenja minute starta i kraja. Trenutno: :{str(_G.START_MINUTE).zfill(2)} → :{str(_G.END_MINUTE).zfill(2)}", inline=False)
+    embed2.add_field(name="/inf_set_draw minute", value=f"Mijenja minutu izvlačenja. Trenutno: :{str(_G.DRAW_MINUTE).zfill(2)}", inline=False)
+    embed2.add_field(name="/inf_set_slots number", value=f"Mijenja max broj mjesta. Trenutno: {_G.MAX_SLOTS}", inline=False)
     embed2.add_field(name="/inf_set_channel #kanal", value="Mijenja kanal za event.", inline=False)
     embed2.add_field(name="/inf_set_priority_role @Rol", value=f"Rol koji izbacuje zadnjeg bez njega kad je lista puna. Trenutno: **{priority_status}**", inline=False)
     embed2.add_field(name="/inf_clear_priority_role", value="Uklanja priority rol.", inline=False)
     monitor_vc_val = "*(isključeno)*"
-    if MONITOR_VC_ID:
-        mvc = interaction.guild.get_channel(MONITOR_VC_ID)
-        monitor_vc_val = f"**{mvc.name}**" if mvc else f"ID {MONITOR_VC_ID}"
-    embed2.add_field(name="/inf_set_vc_remind minute", value=f"Automatski DM svima na listi — biti u INF VC do :{str(DRAW_MINUTE).zfill(2)}. Trenutno: **{vc_remind_val}**", inline=False)
+    if _G.MONITOR_VC_ID:
+        mvc = interaction.guild.get_channel(_G.MONITOR_VC_ID)
+        monitor_vc_val = f"**{mvc.name}**" if mvc else f"ID {_G.MONITOR_VC_ID}"
+    embed2.add_field(name="/inf_set_vc_remind minute", value=f"Automatski DM svima na listi — biti u INF VC do :{str(_G.DRAW_MINUTE).zfill(2)}. Trenutno: **{vc_remind_val}**", inline=False)
     embed2.add_field(name="/inf_set_vc_remind_off", value="Isključuje automatski VC podsjetnik.", inline=False)
     embed2.add_field(name="/inf_vc_remind", value="Odmah šalje DM podsjetnik svima na listi.", inline=False)
     embed2.add_field(name="/inf_set_monitor_vc #kanal", value=f"Prati koji su učesnici u VC-u — 🟢 u kanalu, 🔴 nije. Trenutno: {monitor_vc_val}", inline=False)
@@ -3508,17 +3658,18 @@ async def help_command(interaction: discord.Interaction):
 ARCHIVE_KEY = 'archive.json'
 ARCHIVE_KEEP = 5
 ARCHIVE_KINDS = {'inf': 'INF', 'rp': 'RP', 'biz': 'BIZ', 'sfere': 'Sfere', 'bonus': 'Bonus'}
-_archive_raw = storage_read(ARCHIVE_KEY)
-ARCHIVE = _archive_raw if isinstance(_archive_raw, dict) else {}
+def _load_archive_for(gid):
+    raw = _gread(ARCHIVE_KEY, gid)
+    return raw if isinstance(raw, dict) else {}
 
 def _archive_put(kind: str, snap: dict, ref=None):
-    lst = ARCHIVE.setdefault(kind, [])
+    lst = _G.ARCHIVE.setdefault(kind, [])
     if ref is not None:
         snap['ref'] = ref
         lst[:] = [s for s in lst if s.get('ref') != ref]   # ista lista -> samo osvježi zapis
     lst.insert(0, snap)
     del lst[ARCHIVE_KEEP:]
-    if not storage_write(ARCHIVE_KEY, ARCHIVE):
+    if not _gwrite(ARCHIVE_KEY, _G.ARCHIVE):
         print("⚠️ Arhiva: spremanje NIJE uspjelo — provjeri DATABASE_URL / DATA_DIR.")
 
 def _archive_event(kind: str, participants, names, channel_id=None, ref=None, extra=None):
@@ -3528,7 +3679,7 @@ def _archive_event(kind: str, participants, names, channel_id=None, ref=None, ex
             return
         ids = [int(x) for x in participants]
         now = datetime.now(TIMEZONE)
-        lst = ARCHIVE.get(kind) or []
+        lst = _G.ARCHIVE.get(kind) or []
         if ref is None and lst and lst[0].get('participants') == ids:
             try:
                 if (now - datetime.fromisoformat(lst[0]['ts'])).total_seconds() < 180:
@@ -3554,7 +3705,7 @@ def _archive_bonus(totals: dict):
 _ARCHIVE_CHOICES = [app_commands.Choice(name=v, value=k) for k, v in ARCHIVE_KINDS.items()]
 
 def _archive_pick(kind: str, n: int):
-    lst = ARCHIVE.get(kind) or []
+    lst = _G.ARCHIVE.get(kind) or []
     return lst[n - 1] if 0 < n <= len(lst) else None
 
 @bot.tree.command(name="zadnja_lista", description="Vrati/prikaži spremljenu zadnju listu eventa (INF, RP, BIZ, Sfere, Bonus).")
@@ -3592,12 +3743,12 @@ async def bonus_vrati(interaction: discord.Interaction, koja: app_commands.Range
     snap = _archive_pick('bonus', koja)
     if not snap:
         await interaction.response.send_message("Nema spremljene tablice bonusa.", ephemeral=True); return
-    _archive_bonus(BONUS['totals'])   # trenutna tablica ide u arhivu da se povrat može poništiti
-    BONUS['totals'] = {k: int(v) for k, v in snap['totals'].items()}
+    _archive_bonus(_G.BONUS['totals'])   # trenutna tablica ide u arhivu da se povrat može poništiti
+    _G.BONUS['totals'] = {k: int(v) for k, v in snap['totals'].items()}
     _save_bonus()
     ts = int(datetime.fromisoformat(snap['ts']).timestamp())
     await interaction.response.send_message(
-        f"✅ Tablica bonusa vraćena iz arhive (spremljeno <t:{ts}:F>, igrača: {len(BONUS['totals'])}). "
+        f"✅ Tablica bonusa vraćena iz arhive (spremljeno <t:{ts}:F>, igrača: {len(_G.BONUS['totals'])}). "
         f"Prethodno stanje je spremljeno u arhivu.", ephemeral=True)
 
 
@@ -3634,7 +3785,7 @@ async def storage_status(interaction: discord.Interaction):
     test = await asyncio.to_thread(_storage_selftest)
     msg = (f"💾 **Spremanje:** {_storage_backend_text()}\n"
            f"🧪 **Test:** {test}\n"
-           f"📊 **Bonus tablica trenutno:** {len(BONUS['totals'])} igrača")
+           f"📊 **Bonus tablica trenutno:** {len(_G.BONUS['totals'])} igrača")
     if not STORAGE_DURABLE or (not DATABASE_URL and 'DATA_DIR' not in os.environ):
         msg += "\n\n⚠️ Podaci se **gube pri restartu**. Spoji Postgres (`DATABASE_URL` + `psycopg2-binary` u requirements.txt) ili volume + `DATA_DIR`."
     elif 'DATA_DIR' in os.environ and not DATABASE_URL and not os.path.ismount(os.path.abspath(DATA_DIR)):
@@ -3651,10 +3802,10 @@ DAY_NAMES = ['ponedjeljak', 'utorak', 'srijeda', 'četvrtak', 'petak', 'subota',
 DAY_INSTR = ['ponedjeljkom', 'utorkom', 'srijedom', 'četvrtkom', 'petkom', 'subotom', 'nedjeljom']
 BONUS_RE = re.compile(r'<@!?(\d+)>\s*([+-]?\d[\d.,]*)')
 
-def _load_bonus():
+def _load_bonus_for(gid):
     data = {'active': False, 'channel_id': 0, 'totals': {}, 'last_reset': None,
             'day': 5, 'hour': 22, 'minute': 0, 'role_ids': []}
-    saved = storage_read(BONUS_KEY)
+    saved = _gread(BONUS_KEY, gid)
     if isinstance(saved, dict):
         for k in data:
             if k in saved:
@@ -3664,11 +3815,9 @@ def _load_bonus():
     data['role_ids'] = [int(r) for r in (data.get('role_ids') or [])]
     return data
 
-BONUS = _load_bonus()
-
 def _save_bonus():
     """Odmah sprema bonuse u trajno spremište (Postgres ili DATA_DIR)."""
-    if not storage_write(BONUS_KEY, BONUS):
+    if not _gwrite(BONUS_KEY, _G.BONUS):
         print("⚠️ Bonus: spremanje NIJE uspjelo — provjeri DATABASE_URL / DATA_DIR.")
         return False
     return True
@@ -3684,48 +3833,36 @@ async def _get_pins(ch):
 
 _bonus_legacy_ran = False
 
-async def _bonus_legacy_migrate():
-    """Jednokratno: ako u spremištu još nema bonusa, uzmi podatke iz stare pinane kopije;
-    zatim obriši tu poruku (i Discordovu obavijest o pinanju). Bot više ne koristi pinove."""
-    global _bonus_legacy_ran
-    if _bonus_legacy_ran:
-        return
-    _bonus_legacy_ran = True
-    if not STORAGE_DURABLE:
-        print("⚠️ Bonus: nema trajnog spremišta (postavi DATABASE_URL ili DATA_DIR na volume) — "
-              "na hostingu s efemernim diskom tablica se gubi pri restartu.")
-        return  # stari pin ostaje netaknut dok se spremište ne postavi
-    if storage_read(BONUS_LEGACY_MARKER) is not None:
-        return
-
+async def _bonus_legacy_migrate_guild(guild) -> bool:
+    """Jednokratno za jedan server: ako u spremištu još nema bonusa, uzmi podatke iz stare pinane kopije;
+    zatim obriši tu poruku (i Discordovu obavijest o pinanju). Vraća False ako nešto nije uspjelo."""
     legacy = []
-    for guild in bot.guilds:
-        for ch in guild.text_channels:
-            perms = ch.permissions_for(guild.me)
-            if not (perms.view_channel and perms.read_message_history):
-                continue
-            try:
-                pins = await _get_pins(ch)
-            except Exception:
-                continue
-            for m in pins:
-                if m.author.id == bot.user.id and any(a.filename == 'bonus_backup.json' for a in m.attachments):
-                    legacy.append(m)
+    for ch in guild.text_channels:
+        perms = ch.permissions_for(guild.me)
+        if not (perms.view_channel and perms.read_message_history):
+            continue
+        try:
+            pins = await _get_pins(ch)
+        except Exception:
+            continue
+        for m in pins:
+            if m.author.id == bot.user.id and any(a.filename == 'bonus_backup.json' for a in m.attachments):
+                legacy.append(m)
 
-    if legacy and storage_read(BONUS_KEY) is None:
+    if legacy and _gread(BONUS_KEY) is None:
         best = max(legacy, key=lambda m: m.edited_at or m.created_at)
         try:
             att = next(a for a in best.attachments if a.filename == 'bonus_backup.json')
             saved = json.loads((await att.read()).decode('utf-8'))
-            for k in BONUS:
+            for k in _G.BONUS:
                 if k in saved:
-                    BONUS[k] = saved[k]
+                    _G.BONUS[k] = saved[k]
             if not _save_bonus():
-                return  # ne briši staru kopiju ako novo spremište nije prihvatilo podatke
+                return False  # ne briši staru kopiju ako novo spremište nije prihvatilo podatke
             print(f"♻️ Bonusi preuzeti iz stare pinane kopije (#{best.channel.name}).")
         except Exception as e:
             print(f"⚠️ Bonus: čitanje stare kopije nije uspjelo ({e}) — kopija ostaje netaknuta.")
-            return
+            return False
 
     for m in legacy:
         ch = m.channel
@@ -3742,7 +3879,30 @@ async def _bonus_legacy_migrate():
             await m.delete()  # brisanjem nestaje i pin
         except Exception as e:
             print(f"⚠️ Bonus: stara kopija u #{getattr(ch, 'name', ch)} nije obrisana ({e}) — obriši je ručno.")
-    storage_write(BONUS_LEGACY_MARKER, {'done': True})
+    return True
+
+async def _bonus_legacy_migrate():
+    """Jednokratno za sve servere (svaki sa svojim bonusima). Bot više ne koristi pinove."""
+    global _bonus_legacy_ran
+    if _bonus_legacy_ran:
+        return
+    _bonus_legacy_ran = True
+    if not STORAGE_DURABLE:
+        print("⚠️ Bonus: nema trajnog spremišta (postavi DATABASE_URL ili DATA_DIR na volume) — "
+              "na hostingu s efemernim diskom tablica se gubi pri restartu.")
+        return  # stari pin ostaje netaknut dok se spremište ne postavi
+    if storage_read(BONUS_LEGACY_MARKER) is not None:
+        return
+    ok = True
+    for guild in list(bot.guilds):
+        try:
+            if not await _run_in_guild(guild.id, _bonus_legacy_migrate_guild, guild):
+                ok = False
+        except Exception as e:
+            print(f"⚠️ Bonus legacy ({guild.name}): {e}")
+            ok = False
+    if ok:
+        storage_write(BONUS_LEGACY_MARKER, {'done': True})
 
 def _fmt_money(n: int) -> str:
     return f"{n:,}".replace(",", ".")
@@ -3755,12 +3915,12 @@ def _parse_amount(raw: str):
         return None
 
 def _bonus_schedule_text() -> str:
-    return f"{DAY_INSTR[BONUS['day']]} u {BONUS['hour']:02d}:{BONUS['minute']:02d}"
+    return f"{DAY_INSTR[_G.BONUS['day']]} u {_G.BONUS['hour']:02d}:{_G.BONUS['minute']:02d}"
 
 def _last_week_boundary(now):
     """Zadnji termin ispisa/reseta (zadani dan + sat, Europe/Zagreb) koji je <= now."""
-    t = dtime(BONUS['hour'], BONUS['minute'])
-    d = now.date() - timedelta(days=(now.weekday() - BONUS['day']) % 7)
+    t = dtime(_G.BONUS['hour'], _G.BONUS['minute'])
+    d = now.date() - timedelta(days=(now.weekday() - _G.BONUS['day']) % 7)
     cand = TIMEZONE.localize(datetime.combine(d, t))
     if cand > now:
         cand = TIMEZONE.localize(datetime.combine(d - timedelta(days=7), t))
@@ -3768,16 +3928,16 @@ def _last_week_boundary(now):
 
 def _bonus_add(uid: int, amount: int) -> int:
     key = str(uid)
-    BONUS['totals'][key] = BONUS['totals'].get(key, 0) + amount
-    if BONUS['totals'][key] == 0:
-        del BONUS['totals'][key]
+    _G.BONUS['totals'][key] = _G.BONUS['totals'].get(key, 0) + amount
+    if _G.BONUS['totals'][key] == 0:
+        del _G.BONUS['totals'][key]
         _save_bonus()
         return 0
     _save_bonus()
-    return BONUS['totals'][key]
+    return _G.BONUS['totals'][key]
 
 def build_bonus_embeds(title: str, totals=None):
-    items = sorted((BONUS['totals'] if totals is None else totals).items(), key=lambda kv: kv[1], reverse=True)
+    items = sorted((_G.BONUS['totals'] if totals is None else totals).items(), key=lambda kv: kv[1], reverse=True)
     if not items:
         return [NHEmbed(title=title, description="*Nema upisanih bonusa.*", color=NH_CREAM)]
     medals = ["🥇", "🥈", "🥉"]
@@ -3805,19 +3965,18 @@ async def _send_bonus_table(channel, title):
     for e in build_bonus_embeds(title):
         await channel.send(embed=e, allowed_mentions=discord.AllowedMentions.none())
 
-@tasks.loop(minutes=1)
-async def bonus_weekly_scheduler():
+async def _bonus_weekly_scheduler_once():
     now = datetime.now(TIMEZONE)
     boundary = _last_week_boundary(now)
     key = boundary.isoformat()
-    if BONUS['last_reset'] is None:
-        BONUS['last_reset'] = key
+    if _G.BONUS['last_reset'] is None:
+        _G.BONUS['last_reset'] = key
         _save_bonus()
         return
-    if BONUS['last_reset'] == key:
+    if _G.BONUS['last_reset'] == key:
         return
-    channel = await _get_channel(BONUS['channel_id'])
-    if channel is None and BONUS['totals']:
+    channel = await _get_channel(_G.BONUS['channel_id'])
+    if channel is None and _G.BONUS['totals']:
         print("⚠️ Bonus: kanal nije postavljen/dostupan — tablica nije ispisana, reset odgođen. Koristi /event u kanalu.")
         return
     if channel is not None:
@@ -3827,10 +3986,15 @@ async def bonus_weekly_scheduler():
         except Exception as e:
             print(f"⚠️ Bonus ispis greška: {e}")
             return
-    _archive_bonus(BONUS['totals'])
-    BONUS['totals'] = {}
-    BONUS['last_reset'] = key
+    _archive_bonus(_G.BONUS['totals'])
+    _G.BONUS['totals'] = {}
+    _G.BONUS['last_reset'] = key
     _save_bonus()
+
+
+@tasks.loop(minutes=1)
+async def bonus_weekly_scheduler():
+    await _for_each_guild(_bonus_weekly_scheduler_once)
 
 def _process_bonus_text(text: str, strict: bool = False, mode: str = 'add'):
     """Parsira 'text' (jedna ili više linija: @korisnik iznos), upisuje bonuse, vraća linije odgovora."""
@@ -3866,7 +4030,7 @@ def _remove_bonus_mentions(text: str):
         return ["⚠️ Nema nijedne @oznake — npr. `@jakov @leon`."]
     out, changed = [], False
     for uid in ids:
-        old = BONUS['totals'].pop(uid, None)
+        old = _G.BONUS['totals'].pop(uid, None)
         if old is None:
             out.append(f"ℹ️ <@{uid}> nema bonusa u tablici.")
         else:
@@ -3898,10 +4062,8 @@ def _bonus_start_embed():
         ),
         color=NH_CREAM)
 
-_bonus_hint_msgs = {}   # id kanala -> poruka "Unos bonusa AKTIVAN" (briše se čim se upiše prvi unos)
-
 async def _bonus_hint_clear(channel_id):
-    msg = _bonus_hint_msgs.pop(channel_id, None)
+    msg = _G._bonus_hint_msgs.pop(channel_id, None)
     if msg is not None:
         try:
             await msg.delete()
@@ -3912,6 +4074,7 @@ _EVENT_START_RE = re.compile(r'^[/!](event|bonusadd|bonusmin|bonusrem)(?:\s|$)',
 
 @bot.event
 async def on_message(message: discord.Message):
+    _cur_gid.set(message.guild.id if message.guild else 0)
     if message.author.bot or message.guild is None or not isinstance(message.author, discord.Member):
         await bot.process_commands(message)
         return
@@ -3925,8 +4088,8 @@ async def on_message(message: discord.Message):
         parts = message.content.split(None, 1)
         rest = parts[1] if len(parts) > 1 else ""
         if cmd in ('event', 'bonusadd'):
-            BONUS['active'] = True
-            BONUS['channel_id'] = message.channel.id
+            _G.BONUS['active'] = True
+            _G.BONUS['channel_id'] = message.channel.id
             _save_bonus()
             out = _process_bonus_text(rest, strict=True) if rest.strip() else []
             if out:
@@ -3936,7 +4099,7 @@ async def on_message(message: discord.Message):
                 await message.channel.send("💰 Unos bonusa je **aktivan** — nastavi s `@korisnik iznos`.")
             else:
                 await _bonus_hint_clear(message.channel.id)
-                _bonus_hint_msgs[message.channel.id] = await message.channel.send(embed=_bonus_start_embed())
+                _G._bonus_hint_msgs[message.channel.id] = await message.channel.send(embed=_bonus_start_embed())
         elif cmd == 'bonusmin':
             if not rest.strip():
                 await message.reply("ℹ️ Upiši `/bonusmin` pa `@korisnik iznos` (svaki u novi red) — iznos se oduzima.",
@@ -3953,8 +4116,8 @@ async def on_message(message: discord.Message):
                     await message.reply(chunk, mention_author=False, allowed_mentions=none_mentions)
         return
 
-    can_enter = is_admin or any(r.id in BONUS['role_ids'] for r in getattr(message.author, 'roles', []))
-    if BONUS['active'] and message.channel.id == BONUS['channel_id'] and can_enter:
+    can_enter = is_admin or any(r.id in _G.BONUS['role_ids'] for r in getattr(message.author, 'roles', []))
+    if _G.BONUS['active'] and message.channel.id == _G.BONUS['channel_id'] and can_enter:
         out = _process_bonus_text(message.content)
         if out:
             await _bonus_hint_clear(message.channel.id)   # makni uputu nakon svakog unosa
@@ -3968,8 +4131,8 @@ class BonusResetConfirm(discord.ui.View):
 
     @discord.ui.button(label="Da, obriši sve", style=discord.ButtonStyle.danger)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
-        _archive_bonus(BONUS['totals'])
-        BONUS['totals'] = {}
+        _archive_bonus(_G.BONUS['totals'])
+        _G.BONUS['totals'] = {}
         _save_bonus()
         await interaction.response.edit_message(content="🗑️ Tablica bonusa je resetirana. Vrati je s `/bonus_vrati`.", view=None)
 
@@ -3978,8 +4141,8 @@ class BonusResetConfirm(discord.ui.View):
         await interaction.response.edit_message(content="Odustao si.", view=None)
 
 async def _start_bonus_interaction(interaction: discord.Interaction, lista):
-    BONUS['active'] = True
-    BONUS['channel_id'] = interaction.channel.id
+    _G.BONUS['active'] = True
+    _G.BONUS['channel_id'] = interaction.channel.id
     _save_bonus()
     await _bonus_hint_clear(interaction.channel.id)
     await interaction.response.send_message(embed=_bonus_start_embed())
@@ -3993,7 +4156,7 @@ async def _start_bonus_interaction(interaction: discord.Interaction, lista):
             pass
     else:
         try:
-            _bonus_hint_msgs[interaction.channel.id] = await interaction.original_response()
+            _G._bonus_hint_msgs[interaction.channel.id] = await interaction.original_response()
         except Exception:
             pass
 
@@ -4033,7 +4196,7 @@ async def bonusrem_cmd(interaction: discord.Interaction, lista: str):
 @bot.tree.command(name="event_kraj", description="Zaustavlja unos bonusa (podaci ostaju do subote 22:00).")
 @app_commands.default_permissions(administrator=True)
 async def event_kraj(interaction: discord.Interaction):
-    BONUS['active'] = False
+    _G.BONUS['active'] = False
     _save_bonus()
     await interaction.response.send_message(f"⏹️ Unos bonusa zaustavljen. Tablica se i dalje ispisuje {_bonus_schedule_text()}.", ephemeral=True)
 
@@ -4071,7 +4234,7 @@ async def bonus_oduzmi(interaction: discord.Interaction, member: discord.Member,
 @app_commands.describe(member="Korisnik")
 @app_commands.default_permissions(administrator=True)
 async def bonus_ukloni(interaction: discord.Interaction, member: discord.Member):
-    if BONUS['totals'].pop(str(member.id), None) is None:
+    if _G.BONUS['totals'].pop(str(member.id), None) is None:
         await interaction.response.send_message("❌ Korisnik nema bonusa u tablici.", ephemeral=True); return
     _save_bonus()
     await interaction.response.send_message(f"🗑️ {member.mention} maknut iz tablice.", allowed_mentions=discord.AllowedMentions.none())
@@ -4079,7 +4242,7 @@ async def bonus_ukloni(interaction: discord.Interaction, member: discord.Member)
 @bot.tree.command(name="bonus_ispis", description="Odmah ispisuje tablicu u bonus kanal (bez resetiranja).")
 @app_commands.default_permissions(administrator=True)
 async def bonus_ispis(interaction: discord.Interaction):
-    channel = await _get_channel(BONUS['channel_id'])
+    channel = await _get_channel(_G.BONUS['channel_id'])
     if channel is None:
         await interaction.response.send_message("❌ Bonus kanal nije postavljen. Upiši /event u željenom kanalu.", ephemeral=True); return
     await interaction.response.send_message("📤 Ispisujem tablicu...", ephemeral=True)
@@ -4094,7 +4257,7 @@ async def bonus_reset(interaction: discord.Interaction):
 @app_commands.describe(channel="Kanal za ispis")
 @app_commands.default_permissions(administrator=True)
 async def bonus_kanal(interaction: discord.Interaction, channel: discord.TextChannel):
-    BONUS['channel_id'] = channel.id
+    _G.BONUS['channel_id'] = channel.id
     _save_bonus()
     await interaction.response.send_message(f"✅ Tjedna tablica ispisivat će se u {channel.mention}.", ephemeral=True)
 
@@ -4131,17 +4294,17 @@ def _parse_hhmm(raw: str):
     return None
 
 def _bonus_setup_embed(guild: discord.Guild):
-    ch = bot.get_channel(BONUS['channel_id']) if BONUS['channel_id'] else None
+    ch = bot.get_channel(_G.BONUS['channel_id']) if _G.BONUS['channel_id'] else None
     ch_val = ch.mention if ch else "❌ Nije postavljen"
-    role_val = ", ".join(f"<@&{r}>" for r in BONUS['role_ids']) or "*samo admini*"
-    status = "🟢 AKTIVAN" if BONUS['active'] else "🔴 ZAUSTAVLJEN"
+    role_val = ", ".join(f"<@&{r}>" for r in _G.BONUS['role_ids']) or "*samo admini*"
+    status = "🟢 AKTIVAN" if _G.BONUS['active'] else "🔴 ZAUSTAVLJEN"
     embed = NHEmbed(title="⚙️ Nighthawk — Bonus Setup", color=NH_CREAM,
         description="Klikni gumbe ispod za postavljanje tjednih bonusa.\nUnos: `@korisnik iznos` u bonus kanalu dok je unos aktivan.")
     embed.add_field(name="📡 Kanal", value=ch_val, inline=True)
     embed.add_field(name="📥 Unos", value=status, inline=True)
     embed.add_field(name="📅 Ispis + reset", value=f"{_bonus_schedule_text()}", inline=True)
     embed.add_field(name="👥 Dodatne role za unos", value=role_val, inline=True)
-    embed.add_field(name="🧾 U tablici", value=f"{len(BONUS['totals'])} igrača · {_fmt_money(sum(BONUS['totals'].values()))}", inline=True)
+    embed.add_field(name="🧾 U tablici", value=f"{len(_G.BONUS['totals'])} igrača · {_fmt_money(sum(_G.BONUS['totals'].values()))}", inline=True)
     embed.set_footer(text="Vidljivo samo tebi")
     return embed
 
@@ -4152,19 +4315,19 @@ class BonusSetupModal(discord.ui.Modal, title="⚙️ Nighthawk — Bonus Konfig
         self.kanal_id = discord.ui.TextInput(
             label="Kanal ID za bonuse",
             placeholder="Desni klik na kanal → Kopiraj ID",
-            default=str(BONUS['channel_id']) if BONUS['channel_id'] else "",
+            default=str(_G.BONUS['channel_id']) if _G.BONUS['channel_id'] else "",
             required=False, max_length=25,
         )
         self.dan = discord.ui.TextInput(
             label="Dan ispisa i reseta",
             placeholder="npr. subota (ili pon, uto, sri, cet, pet, sub, ned)",
-            default=DAY_NAMES[BONUS['day']],
+            default=DAY_NAMES[_G.BONUS['day']],
             required=False, max_length=15,
         )
         self.vrijeme = discord.ui.TextInput(
             label="Vrijeme ispisa i reseta (HH:MM)",
             placeholder="npr. 22:00",
-            default=f"{BONUS['hour']:02d}:{BONUS['minute']:02d}",
+            default=f"{_G.BONUS['hour']:02d}:{_G.BONUS['minute']:02d}",
             required=False, max_length=5,
         )
         for item in [self.kanal_id, self.dan, self.vrijeme]:
@@ -4200,16 +4363,16 @@ class BonusSetupModal(discord.ui.Modal, title="⚙️ Nighthawk — Bonus Konfig
             await interaction.response.send_message("\n".join(errors), ephemeral=True); return
 
         if new_channel_id is not None:
-            BONUS['channel_id'] = new_channel_id
+            _G.BONUS['channel_id'] = new_channel_id
             applied.append(f"📡 Kanal: <#{new_channel_id}>")
         schedule_changed = False
-        if new_day is not None and new_day != BONUS['day']:
-            BONUS['day'] = new_day; schedule_changed = True
-        if new_time is not None and new_time != (BONUS['hour'], BONUS['minute']):
-            BONUS['hour'], BONUS['minute'] = new_time; schedule_changed = True
+        if new_day is not None and new_day != _G.BONUS['day']:
+            _G.BONUS['day'] = new_day; schedule_changed = True
+        if new_time is not None and new_time != (_G.BONUS['hour'], _G.BONUS['minute']):
+            _G.BONUS['hour'], _G.BONUS['minute'] = new_time; schedule_changed = True
         if schedule_changed:
             # novi raspored ne smije odmah okinuti ispis/reset
-            BONUS['last_reset'] = _last_week_boundary(datetime.now(TIMEZONE)).isoformat()
+            _G.BONUS['last_reset'] = _last_week_boundary(datetime.now(TIMEZONE)).isoformat()
             applied.append(f"📅 Ispis + reset: {_bonus_schedule_text()}")
         _save_bonus()
         if not applied:
@@ -4223,7 +4386,7 @@ class BonusRoleModal(discord.ui.Modal, title="👥 Event — Role za unos"):
         self.role_id = discord.ui.TextInput(
             label="ID-evi rola (zarezom) — prazno = samo admini",
             placeholder="npr. 123456789, 987654321  (ili koristi /bonus_role)",
-            default=", ".join(str(r) for r in BONUS['role_ids']),
+            default=", ".join(str(r) for r in _G.BONUS['role_ids']),
             required=False, max_length=400, style=discord.TextStyle.paragraph,
         )
         self.add_item(self.role_id)
@@ -4232,7 +4395,7 @@ class BonusRoleModal(discord.ui.Modal, title="👥 Event — Role za unos"):
         guild = bot.get_guild(self.guild_id)
         raw = self.role_id.value.strip()
         if not raw:
-            BONUS['role_ids'] = []; _save_bonus()
+            _G.BONUS['role_ids'] = []; _save_bonus()
             await interaction.response.send_message("✅ Unos bonusa samo za admine.", ephemeral=True); return
         ids, bad = [], []
         for part in re.split(r'[,\s]+', raw):
@@ -4244,9 +4407,9 @@ class BonusRoleModal(discord.ui.Modal, title="👥 Event — Role za unos"):
                 bad.append(part)
         if bad:
             await interaction.response.send_message(f"❌ Nisu pronađene role: {', '.join(bad)}", ephemeral=True); return
-        BONUS['role_ids'] = list(dict.fromkeys(ids)); _save_bonus()
+        _G.BONUS['role_ids'] = list(dict.fromkeys(ids)); _save_bonus()
         await interaction.response.send_message(
-            "✅ Osim admina, bonuse smiju unositi: " + ", ".join(f"<@&{r}>" for r in BONUS['role_ids']),
+            "✅ Osim admina, bonuse smiju unositi: " + ", ".join(f"<@&{r}>" for r in _G.BONUS['role_ids']),
             ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 class BonusRoleView(discord.ui.View):
@@ -4256,7 +4419,7 @@ class BonusRoleView(discord.ui.View):
         self.author_id = author_id
 
     def text(self):
-        roles = ", ".join(f"<@&{r}>" for r in BONUS['role_ids']) or "*nijedna — samo admini*"
+        roles = ", ".join(f"<@&{r}>" for r in _G.BONUS['role_ids']) or "*nijedna — samo admini*"
         return (f"👥 **Role koje smiju unositi bonuse:** {roles}\n"
                 "Odaberi role u izborniku (novi odabir zamjenjuje stari). Admini mogu uvijek.")
 
@@ -4264,7 +4427,7 @@ class BonusRoleView(discord.ui.View):
     async def pick(self, interaction: discord.Interaction, select: discord.ui.RoleSelect):
         if interaction.user.id != self.author_id:
             await interaction.response.send_message("❌ Ovo može koristiti samo onaj tko je otvorio izbornik.", ephemeral=True); return
-        BONUS['role_ids'] = [r.id for r in select.values]
+        _G.BONUS['role_ids'] = [r.id for r in select.values]
         _save_bonus()
         await interaction.response.edit_message(content=self.text(), view=self)
 
@@ -4272,7 +4435,7 @@ class BonusRoleView(discord.ui.View):
     async def clear(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.author_id:
             await interaction.response.send_message("❌ Ovo može koristiti samo onaj tko je otvorio izbornik.", ephemeral=True); return
-        BONUS['role_ids'] = []
+        _G.BONUS['role_ids'] = []
         _save_bonus()
         await interaction.response.edit_message(content=self.text(), view=self)
 
@@ -4290,8 +4453,8 @@ class BonusSetupView(discord.ui.View):
         super().__init__(timeout=600)
         self.guild_id = guild_id
         self.author_id = author_id
-        self.toggle.label = "⏹️ Zaustavi unos" if BONUS['active'] else "▶️ Pokreni unos"
-        self.toggle.style = discord.ButtonStyle.danger if BONUS['active'] else discord.ButtonStyle.success
+        self.toggle.label = "⏹️ Zaustavi unos" if _G.BONUS['active'] else "▶️ Pokreni unos"
+        self.toggle.style = discord.ButtonStyle.danger if _G.BONUS['active'] else discord.ButtonStyle.success
 
     def _check(self, interaction: discord.Interaction) -> bool:
         return interaction.user.id == self.author_id
@@ -4312,12 +4475,12 @@ class BonusSetupView(discord.ui.View):
     @discord.ui.button(label="▶️ Pokreni unos", style=discord.ButtonStyle.success)
     async def toggle(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not self._check(interaction): await self._deny(interaction); return
-        if BONUS['active']:
-            BONUS['active'] = False
+        if _G.BONUS['active']:
+            _G.BONUS['active'] = False
         else:
-            if not BONUS['channel_id']:
-                BONUS['channel_id'] = interaction.channel.id
-            BONUS['active'] = True
+            if not _G.BONUS['channel_id']:
+                _G.BONUS['channel_id'] = interaction.channel.id
+            _G.BONUS['active'] = True
         _save_bonus()
         new_view = BonusSetupView(self.guild_id, self.author_id)
         await interaction.response.edit_message(embed=_bonus_setup_embed(interaction.guild), view=new_view)
@@ -4331,7 +4494,7 @@ class BonusSetupView(discord.ui.View):
     @discord.ui.button(label="📤 Ispiši u kanal", style=discord.ButtonStyle.secondary)
     async def post(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not self._check(interaction): await self._deny(interaction); return
-        channel = await _get_channel(BONUS['channel_id'])
+        channel = await _get_channel(_G.BONUS['channel_id'])
         if channel is None:
             await interaction.response.send_message("❌ Kanal nije postavljen — klikni 🔧 Konfiguracija.", ephemeral=True); return
         await interaction.response.send_message("📤 Ispisujem tablicu...", ephemeral=True)
@@ -4418,7 +4581,7 @@ async def helprp(interaction: discord.Interaction):
     e.add_field(name="/rp_kick @korisnik", value="Makni korisnika s RP liste.", inline=False)
     e.add_field(name="/rp_remind", value="Ručno šalje podsjetnik za RP event.", inline=False)
     e.add_field(name="/rp_vc_remind", value="Odmah šalje DM svima na RP listi.", inline=False)
-    e.add_field(name="/rp_blokira_inf", value=f"Uključi/isključi: kad je RP sat aktivan, INF se ne pokreće. Trenutno: **{'DA' if RP_BLOCKS_INF else 'NE'}**", inline=False)
+    e.add_field(name="/rp_blokira_inf", value=f"Uključi/isključi: kad je RP sat aktivan, INF se ne pokreće. Trenutno: **{'DA' if _G.RP_BLOCKS_INF else 'NE'}**", inline=False)
     e.set_footer(text="Sve admin komande vidljive su samo tebi.")
     await interaction.response.send_message(embed=e, ephemeral=True)
 
@@ -4481,11 +4644,8 @@ SFERE_MAX_SLOTS = 50
 SFERE_LIST_DELETE_MIN = 6      # gotov popis se briše ovoliko minuta nakon objave
 SFERE_LATE_GRACE_MIN = 2       # ako je bot zakasnio više od ovoga, ne objavljuje popis, samo počisti
 
-_sfere_cfg = storage_read(SFERE_SETTINGS_KEY)
-SFERE_PRIORITY_ROLE_ID = _sfere_cfg.get('priority_role_id') if isinstance(_sfere_cfg, dict) else None
-# Rolovi koji smiju micati ljude s Sfere liste (admini mogu uvijek). Prazno = samo admini.
-SFERE_KICK_ROLE_IDS = [int(x) for x in (_sfere_cfg.get('kick_role_ids') or [])] if isinstance(_sfere_cfg, dict) else []
-sfere_events = {}   # id poruke liste -> {id, channel_id, end_ts (=zatvaranje), max_slots, participants, names, locked, msg_ids, list_msg_ids, delete_ts}
+# Po serveru (GuildState): SFERE_PRIORITY_ROLE_ID, SFERE_KICK_ROLE_IDS (rolovi koji smiju micati ljude s liste; admini uvijek),
+# sfere_events (id poruke liste -> {id, channel_id, end_ts (=zatvaranje), max_slots, participants, names, locked, msg_ids, list_msg_ids, delete_ts})
 
 _SFERE_TIME_RE = re.compile(r'^\s*(\d{1,2})(?:\s*[:.hH]\s*(\d{2}))?\s*$')
 
@@ -4504,12 +4664,12 @@ def _sfere_parse_time(text: str):
     return cand
 
 def _sfere_save_settings():
-    storage_write(SFERE_SETTINGS_KEY, {'priority_role_id': SFERE_PRIORITY_ROLE_ID,
-                                       'kick_role_ids': SFERE_KICK_ROLE_IDS})
+    _gwrite(SFERE_SETTINGS_KEY, {'priority_role_id': _G.SFERE_PRIORITY_ROLE_ID,
+                                       'kick_role_ids': _G.SFERE_KICK_ROLE_IDS})
 
 def _sfere_persist():
-    storage_write(SFERE_KEY, {'events': [
-        dict(ev, names={str(k): v for k, v in ev['names'].items()}) for ev in sfere_events.values()
+    _gwrite(SFERE_KEY, {'events': [
+        dict(ev, names={str(k): v for k, v in ev['names'].items()}) for ev in _G.sfere_events.values()
     ]})
 
 SFERE_MODES = {'napad': ('Napad', '⚔️', 'napadamo'), 'obrana': ('Obrana', '🛡️', 'branimo')}
@@ -4533,7 +4693,7 @@ def _sfere_end_at(ev):
     return datetime.fromtimestamp(ev['end_ts'], TIMEZONE)
 
 def _sfere_has_prio(member) -> bool:
-    return bool(SFERE_PRIORITY_ROLE_ID and member and any(r.id == SFERE_PRIORITY_ROLE_ID for r in member.roles))
+    return bool(_G.SFERE_PRIORITY_ROLE_ID and member and any(r.id == _G.SFERE_PRIORITY_ROLE_ID for r in member.roles))
 
 def _sfere_entry_text(ev, guild, uid) -> str:
     member = guild.get_member(uid) if guild else None
@@ -4550,10 +4710,10 @@ def _sfere_can_manage(ev, user) -> bool:
         return False
     if user.guild_permissions.administrator:
         return True
-    return any(r.id in SFERE_KICK_ROLE_IDS for r in user.roles)
+    return any(r.id in _G.SFERE_KICK_ROLE_IDS for r in user.roles)
 
 def _sfere_kick_roles_text() -> str:
-    return ", ".join(f"<@&{rid}>" for rid in SFERE_KICK_ROLE_IDS) if SFERE_KICK_ROLE_IDS else "*nijedna — samo admini*"
+    return ", ".join(f"<@&{rid}>" for rid in _G.SFERE_KICK_ROLE_IDS) if _G.SFERE_KICK_ROLE_IDS else "*nijedna — samo admini*"
 
 def build_sfere_embed(ev):
     channel = bot.get_channel(ev['channel_id'])
@@ -4599,13 +4759,13 @@ class SfereJoinButtonView(discord.ui.View):
     @discord.ui.button(label="Udi na Sfere listu", style=discord.ButtonStyle.success, custom_id="sfere_join")
     async def join(self, interaction: discord.Interaction, button: discord.ui.Button):
         try:
-            ev = sfere_events.get(interaction.message.id)
+            ev = _G.sfere_events.get(interaction.message.id)
             if ev is None:
                 await interaction.response.send_message("❌ Ova Sfere lista više nije aktivna.", ephemeral=True); return
             if ev['locked']:
                 await interaction.response.send_message("🔒 Lista je zaključana!", ephemeral=True); return
             uid = interaction.user.id
-            if uid in BAN_USERS:
+            if uid in _G.BAN_USERS:
                 await interaction.response.send_message("🚫 Baniran/a si.", ephemeral=True); return
             if uid in ev['participants']:
                 await interaction.response.send_message("⚠️ Već si na listi!", ephemeral=True); return
@@ -4618,7 +4778,7 @@ class SfereJoinButtonView(discord.ui.View):
             if len(ev['participants']) >= ev['max_slots']:
                 if not has_priority:
                     await interaction.response.send_message(f"❌ Lista je puna ({ev['max_slots']}/{ev['max_slots']}).", ephemeral=True); return
-                bumped = _priority_bump(guild, ev['participants'], SFERE_PRIORITY_ROLE_ID, uid)
+                bumped = _priority_bump(guild, ev['participants'], _G.SFERE_PRIORITY_ROLE_ID, uid)
                 if bumped is None:
                     await interaction.response.send_message("❌ Lista je puna i svi imaju priority rolu.", ephemeral=True); return
                 bm = guild.get_member(bumped) if guild else None
@@ -4652,7 +4812,7 @@ class SfereJoinButtonView(discord.ui.View):
     @discord.ui.button(label="Izađi sa Sfere liste", style=discord.ButtonStyle.danger, custom_id="sfere_leave")
     async def leave(self, interaction: discord.Interaction, button: discord.ui.Button):
         try:
-            ev = sfere_events.get(interaction.message.id)
+            ev = _G.sfere_events.get(interaction.message.id)
             if ev is None:
                 await interaction.response.send_message("❌ Ova Sfere lista više nije aktivna.", ephemeral=True); return
             if ev['locked']:
@@ -4675,7 +4835,7 @@ class SfereJoinButtonView(discord.ui.View):
     @discord.ui.button(label="Makni", style=discord.ButtonStyle.secondary, custom_id="sfere_kick")
     async def kick(self, interaction: discord.Interaction, button: discord.ui.Button):
         try:
-            ev = sfere_events.get(interaction.message.id)
+            ev = _G.sfere_events.get(interaction.message.id)
             if ev is None:
                 await interaction.response.send_message("❌ Ova Sfere lista više nije aktivna.", ephemeral=True); return
             if not _sfere_can_manage(ev, interaction.user):
@@ -4704,7 +4864,7 @@ class SfereKickView(discord.ui.View):
         self._build()
 
     def _parts(self):
-        ev = sfere_events.get(self.ev_id)
+        ev = _G.sfere_events.get(self.ev_id)
         return (ev, ev['participants'][:ev['max_slots']]) if ev else (None, [])
 
     def _pages(self, n):
@@ -4740,7 +4900,7 @@ class SfereKickView(discord.ui.View):
 
     def _turn(self, delta):
         async def cb(interaction: discord.Interaction):
-            ev = sfere_events.get(self.ev_id)
+            ev = _G.sfere_events.get(self.ev_id)
             if ev is None or not _sfere_can_manage(ev, interaction.user):
                 await interaction.response.edit_message(content="❌ Nedostupno.", view=None); return
             self.page += delta
@@ -4751,7 +4911,7 @@ class SfereKickView(discord.ui.View):
     def _make_remove(self, uid):
         async def cb(interaction: discord.Interaction):
             try:
-                ev = sfere_events.get(self.ev_id)
+                ev = _G.sfere_events.get(self.ev_id)
                 if ev is None:
                     await interaction.response.edit_message(content="❌ Ova Sfere lista više nije aktivna.", view=None); return
                 if not _sfere_can_manage(ev, interaction.user):
@@ -4820,7 +4980,7 @@ async def _sfere_cleanup(ev):
     if not ev.get('locked'):   # /sfere_kraj prije zatvaranja — svejedno spremi arhivu
         _archive_event('sfere', ev['participants'][:ev['max_slots']], ev['names'], ev['channel_id'], ref=ev['id'],
                        extra={'sfera': _sfere_end_at(ev).strftime('%d.%m. %H:%M'), 'mode': ev.get('mode'), 'target': _sfere_target(ev) or None})
-    sfere_events.pop(ev['id'], None)
+    _G.sfere_events.pop(ev['id'], None)
     _sfere_persist()
     channel = await _get_channel(ev['channel_id'])
     if channel is not None:
@@ -4831,10 +4991,9 @@ async def _sfere_cleanup(ev):
                 pass  # već obrisano / nema dozvolu
     print(f"🗑️ Sfere lista {ev['id']} obrisana")
 
-@tasks.loop(seconds=10)
-async def sfere_scheduler():
+async def _sfere_scheduler_once():
     now = datetime.now(TIMEZONE)
-    for ev in list(sfere_events.values()):
+    for ev in list(_G.sfere_events.values()):
         try:
             if ev['locked']:
                 dts = ev.get('delete_ts')
@@ -4845,9 +5004,14 @@ async def sfere_scheduler():
         except Exception as e:
             print(f"❌ sfere_scheduler ({ev.get('id')}): {e}")
 
+
+@tasks.loop(seconds=10)
+async def sfere_scheduler():
+    await _for_each_guild(_sfere_scheduler_once)
+
 async def _sfere_restore():
     """Nakon restarta vrati liste koje su bile u tijeku."""
-    saved = storage_read(SFERE_KEY)
+    saved = _gread(SFERE_KEY)
     if not isinstance(saved, dict):
         return
     for raw in saved.get('events', []):
@@ -4873,9 +5037,17 @@ async def _sfere_restore():
         except Exception as e:
             print(f"⚠️ Sfere: preskačem neispravan zapis ({e})")
             continue
-        sfere_events[ev['id']] = ev
-    if sfere_events:
-        print(f"♻️ Sfere: vraćeno lista: {len(sfere_events)}")
+        _G.sfere_events[ev['id']] = ev
+    if _G.sfere_events:
+        print(f"♻️ Sfere: vraćeno lista: {len(_G.sfere_events)}")
+
+async def _sfere_restore_all():
+    """Nakon restarta vrati Sfere liste na svim serverima (svaki server ima svoje)."""
+    for g in list(bot.guilds):
+        try:
+            await _run_in_guild(g.id, _sfere_restore)
+        except Exception as e:
+            print(f"⚠️ Sfere restore greška ({g.name}): {e}")
 
 class SfereTimeModal(discord.ui.Modal, title="🔮 Sfere — nova lista"):
     def __init__(self, mode=None):
@@ -4922,7 +5094,7 @@ class SfereTimeModal(discord.ui.Modal, title="🔮 Sfere — nova lista"):
             await interaction.followup.send(f"❌ Nisam uspio objaviti listu u ovom kanalu: {e}", ephemeral=True); return
         ev['id'] = msg.id
         ev['msg_ids'] = [msg.id]
-        sfere_events[msg.id] = ev
+        _G.sfere_events[msg.id] = ev
         try:
             md = SFERE_MODES.get(self.mode)
             tg = ev['target']
@@ -4982,8 +5154,8 @@ async def sfere_panel(interaction: discord.Interaction):
 @app_commands.describe(rola="Rola koja ima prednost na Sfere listi")
 @app_commands.default_permissions(administrator=True)
 async def sfere_prio(interaction: discord.Interaction, rola: discord.Role):
-    global SFERE_PRIORITY_ROLE_ID
-    SFERE_PRIORITY_ROLE_ID = rola.id
+    pass  # (postavke i stanje su sada po serveru: _G)
+    _G.SFERE_PRIORITY_ROLE_ID = rola.id
     _sfere_save_settings()
     await interaction.response.send_message(f"✅ Sfere priority rola: {rola.mention}", ephemeral=True,
                                             allowed_mentions=discord.AllowedMentions.none())
@@ -4991,8 +5163,8 @@ async def sfere_prio(interaction: discord.Interaction, rola: discord.Role):
 @bot.tree.command(name="sfere_prio_off", description="Uklanja priority rolu sa Sfere listi.")
 @app_commands.default_permissions(administrator=True)
 async def sfere_prio_off(interaction: discord.Interaction):
-    global SFERE_PRIORITY_ROLE_ID
-    SFERE_PRIORITY_ROLE_ID = None
+    pass  # (postavke i stanje su sada po serveru: _G)
+    _G.SFERE_PRIORITY_ROLE_ID = None
     _sfere_save_settings()
     await interaction.response.send_message("✅ Sfere priority rola uklonjena.", ephemeral=True)
 
@@ -5014,17 +5186,17 @@ class SfereKickRoleView(discord.ui.View):
 
     @discord.ui.select(cls=discord.ui.RoleSelect, placeholder="Odaberi rolove (do 25)...", min_values=1, max_values=25)
     async def pick(self, interaction: discord.Interaction, select: discord.ui.RoleSelect):
-        global SFERE_KICK_ROLE_IDS
+        pass  # (postavke i stanje su sada po serveru: _G)
         if not await self._check(interaction): return
-        SFERE_KICK_ROLE_IDS = [r.id for r in select.values]
+        _G.SFERE_KICK_ROLE_IDS = [r.id for r in select.values]
         _sfere_save_settings()
         await interaction.response.edit_message(content=self.text(), view=self)
 
     @discord.ui.button(label="🗑️ Makni sve rolove", style=discord.ButtonStyle.danger)
     async def clear(self, interaction: discord.Interaction, button: discord.ui.Button):
-        global SFERE_KICK_ROLE_IDS
+        pass  # (postavke i stanje su sada po serveru: _G)
         if not await self._check(interaction): return
-        SFERE_KICK_ROLE_IDS = []
+        _G.SFERE_KICK_ROLE_IDS = []
         _sfere_save_settings()
         await interaction.response.edit_message(content=self.text(), view=self)
 
@@ -5039,7 +5211,7 @@ async def sfere_kick_role(interaction: discord.Interaction):
 @app_commands.default_permissions(administrator=True)
 async def sfere_kraj(interaction: discord.Interaction):
     cid = interaction.channel.id if interaction.channel else 0
-    targets = [ev for ev in sfere_events.values() if ev['channel_id'] == cid]
+    targets = [ev for ev in _G.sfere_events.values() if ev['channel_id'] == cid]
     if not targets:
         await interaction.response.send_message("❌ Nema aktivnih Sfere lista u ovom kanalu.", ephemeral=True); return
     await interaction.response.defer(ephemeral=True)
@@ -5321,6 +5493,7 @@ def _v_prompt(guild_id: int, cfg: dict):
 
 @bot.listen('on_raw_reaction_add')
 async def _v_on_reaction(payload: discord.RawReactionActionEvent):
+    _cur_gid.set(getattr(payload, 'guild_id', 0) or 0)
     if not payload.guild_id or (bot.user and payload.user_id == bot.user.id):
         return
     if payload.member and payload.member.bot:
@@ -5733,6 +5906,7 @@ async def copy_role(interaction: discord.Interaction, source_role: discord.Role,
 async def on_ready():
     print(f"✅ LOGGED IN AS {bot.user} (ID: {bot.user.id})")
     print(f"💾 Spremanje: {_storage_backend_text()}")
+    _migrate_legacy_storage()
     try:
         await bot.change_presence(activity=discord.Activity(type=discord.ActivityType.watching, name="Nighthawk"))
     except Exception as e:
@@ -5754,11 +5928,20 @@ async def on_ready():
     print(f"✅ Slash komande sinkronizirane na {synced_guilds} server(a); definirano ukupno: {len(bot.tree.get_commands())}.")
     if synced_guilds == 0:
         print("⚠️ Nijedan guild nije sinkroniziran! Koristi !sync u Discord kanalu.")
-    if CHANNEL_ID == 0:
-        print("⚠️  Kanal nije postavljen. Admin treba koristiti /inf_set_channel na serveru.")
-    else:
-        print(f"📡 CHANNEL TARGET: {CHANNEL_ID}")
-        print(f"🚛 BOT AKTIVAN — sljedeći event u :{str(START_MINUTE).zfill(2)}")
+    # Komande se registriraju po serveru. Stare GLOBALNE komande iz prijašnjih verzija (npr. /status) ostaju na Discordu
+    # i na svakom serveru daju grešku jer ih kod više nema — makni ih, ali tek kad su komande uspješno na SVIM serverima.
+    if bot.guilds and synced_guilds == len(bot.guilds) and not os.environ.get('KEEP_GLOBAL_COMMANDS'):
+        try:
+            await bot.http.bulk_upsert_global_commands(bot.application_id, [])
+            print("🧹 Stare globalne slash komande uklonjene (sada postoje samo komande po serveru).")
+        except Exception as e:
+            print(f"⚠️ Čišćenje starih globalnih komandi nije uspjelo: {e}")
+    for g in bot.guilds:
+        st = _gs(g.id)
+        if st.CHANNEL_ID == 0:
+            print(f"⚠️  [{g.name}] INF kanal nije postavljen. Admin treba koristiti /inf_set_channel na tom serveru.")
+        else:
+            print(f"📡 [{g.name}] CHANNEL TARGET: {st.CHANNEL_ID} — sljedeći INF event u :{str(st.START_MINUTE).zfill(2)}")
     bot.add_view(JoinButtonView())
     bot.add_view(RPJoinButtonView())
     bot.add_view(BIZJoinButtonView())
@@ -5787,7 +5970,7 @@ async def on_ready():
     if not bonus_weekly_scheduler.is_running():
         bonus_weekly_scheduler.start()
     try:
-        await _sfere_restore()
+        await _sfere_restore_all()
     except Exception as e:
         print(f"⚠️ Sfere restore greška: {e}")
     if not sfere_scheduler.is_running():
@@ -5814,6 +5997,8 @@ async def _sync_guild_commands(guild):
 
 @bot.event
 async def on_guild_join(guild):
+    _cur_gid.set(guild.id)
+    _gs(guild.id)   # napravi prazne postavke za novi server
     # Bot dodan dok radi: odmah registriraj komande na novom serveru (prije se to radilo samo u on_ready).
     await _sync_guild_commands(guild)
     for channel in guild.text_channels:
