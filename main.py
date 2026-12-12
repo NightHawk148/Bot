@@ -174,6 +174,7 @@ def storage_read(name: str):
 SETTINGS_KEY = 'settings.json'
 DEFAULT_SETTINGS = {
     'FAMILY_NAME': 'Nighthawk',  # ime familije, zasebno za svaki server
+    'SFERE_PANEL_MESSAGES': [],  # sačuvane lokacije panela za promenu imena
     # INF event
     'CHANNEL_ID': 0,
     'MAX_SLOTS': 10,
@@ -383,6 +384,98 @@ def save_family_name(gid, value):
         raise OSError("Ime nije spremljeno. Provjeri spremište bota i pokušaj ponovo.")
     st.FAMILY_NAME = value
     return value
+
+
+def rebrand_message_embeds(message, old_name, new_name):
+    """Menja samo brend; učesnici, vremena, opis i dugmad ostaju netaknuti."""
+    aliases = {old_name.casefold(), 'nighthawk'}
+    result = []
+    changed = False
+    for original in message.embeds:
+        data = original.to_dict()
+        title = data.get('title', '')
+        prefix, separator, rest = title.partition(' — ')
+        if separator and prefix.removeprefix('⚙️ ').casefold() in aliases:
+            icon = '⚙️ ' if prefix.startswith('⚙️ ') else ''
+            data['title'] = f'{icon}{new_name} — {rest}'
+            footer = data.get('footer', {})
+            text = footer.get('text', '')
+            note, sep, brand = text.rpartition(' · ')
+            if text.casefold() in aliases:
+                footer['text'] = new_name
+            elif sep and brand.casefold() in aliases:
+                footer['text'] = f'{note} · {new_name}'
+            data['footer'] = footer
+            changed = changed or data != original.to_dict()
+        result.append(discord.Embed.from_dict(data))
+    return result if changed else None
+
+
+async def refresh_family_messages(gid, old_name, current_channel=None):
+    """Poznate poruke + zadnjih 100 poruka u relevantnim kanalima, bez pretrage celog servera."""
+    token = _cur_gid.set(gid)
+    updated = failed = 0
+    seen = set()
+    st = _gs(gid)
+    channels = {}
+    known = []
+
+    async def refresh(message):
+        nonlocal updated, failed
+        if message.id in seen:
+            return
+        seen.add(message.id)
+        # Nikad ne menjaj tuđe poruke ili poruke drugog servera.
+        if (not bot.user or message.author.id != bot.user.id or
+                getattr(message.guild, 'id', None) != gid):
+            return
+        embeds = rebrand_message_embeds(message, old_name, family_name(gid))
+        if embeds is not None:
+            try:
+                await message.edit(embeds=embeds)  # izostavi view da postojeća dugmad ostanu ista
+                updated += 1
+            except discord.HTTPException:
+                failed += 1
+
+    try:
+        for message in (st.current_event_message, st.rp_current_event_message, st.biz_current_event_message):
+            if message is not None:
+                known.append(message)
+                channels[message.channel.id] = message.channel
+        if current_channel is not None and getattr(current_channel.guild, 'id', None) == gid:
+            channels[current_channel.id] = current_channel
+        references = [(ev['channel_id'], ev['id']) for ev in st.sfere_events.values()]
+        references += [(ref['channel_id'], ref['message_id']) for ref in st.SFERE_PANEL_MESSAGES]
+        for cid in (st.CHANNEL_ID, st.RP_CHANNEL_ID, st.BIZ_CHANNEL_ID, st.BONUS.get('channel_id')):
+            if cid:
+                channel = await _get_channel(cid)
+                if channel is not None and getattr(channel.guild, 'id', None) == gid:
+                    channels[cid] = channel
+        for cid, mid in references:
+            channel = channels.get(cid) or await _get_channel(cid)
+            if channel is None or getattr(channel.guild, 'id', None) != gid:
+                failed += 1
+                continue
+            channels[cid] = channel
+            try:
+                known.append(await channel.fetch_message(mid))
+            except discord.NotFound:
+                pass  # već obrisano
+            except discord.HTTPException:
+                failed += 1
+        for message in known:
+            await refresh(message)
+        for channel in channels.values():
+            try:
+                async for message in channel.history(limit=100):
+                    await refresh(message)
+            except discord.HTTPException:
+                failed += 1
+    finally:
+        _cur_gid.reset(token)
+    return updated, failed
+
+
 NH_CREAM = 0xE8DCC4   # krem iz natpisa (zadana boja svih embeda)
 NH_RED   = 0xC0392B   # crveno oko (zaključano / upozorenje)
 NH_GREY  = 0x4B4F54   # neaktivno
@@ -2886,6 +2979,7 @@ class FamilyNameModal(discord.ui.Modal, title="Ime familije"):
             await interaction.response.send_message("❌ Samo administrator koji je otvorio /setup može mijenjati ime.", ephemeral=True)
             return
         _cur_gid.set(self.guild_id)
+        old_name = family_name(self.guild_id)
         try:
             save_family_name(self.guild_id, self.name_input.value)
         except (ValueError, OSError) as error:
@@ -2893,13 +2987,21 @@ class FamilyNameModal(discord.ui.Modal, title="Ime familije"):
             return
         await interaction.response.edit_message(
             embed=family_setup_embed(), view=FamilySetupView(self.guild_id, self.author_id))
+        updated, failed = await refresh_family_messages(
+            self.guild_id, old_name, getattr(interaction, 'channel', None))
+        if updated or failed:
+            text = f"✅ Ime spremljeno. Osveženo poruka: {updated}."
+            if failed:
+                text += " Neke poruke nisu dostupne; proveri dozvole za čitanje istorije i izmenu botovih poruka."
+            await interaction.followup.send(text, ephemeral=True)
 
 
 def family_setup_embed():
     embed = NHEmbed(title=f"⚙️ {family_name()} — Setup",
         description="Klikni **Ime familije** za promjenu naziva na ovom serveru.\n"
                     "Izabrano ime koristi se u novim listama, bonusima, sferama i porukama bota.\n"
-                    "Postojeće poslane poruke ostaju nepromijenjene.")
+                    "Osvežavaju se i poznate liste i Sfere paneli, kao i poslednjih 100 poruka "
+                    "u ovom i podešenim kanalima. Za stariji nesačuvani panel ponovo koristi `/sfere_panel`.")
     embed.add_field(name="Ime familije", value=discord.utils.escape_markdown(family_name()), inline=False)
     embed.set_footer(text="Vidljivo samo tebi • Postavke vrijede samo za ovaj server")
     return embed
@@ -5251,7 +5353,10 @@ async def sfere_panel(interaction: discord.Interaction):
         ),
         color=NH_CREAM)
     try:
-        await interaction.channel.send(embed=embed, view=SferePanelView())
+        message = await interaction.channel.send(embed=embed, view=SferePanelView())
+        _G.SFERE_PANEL_MESSAGES.append({'channel_id': interaction.channel.id, 'message_id': message.id})
+        _G.SFERE_PANEL_MESSAGES = _G.SFERE_PANEL_MESSAGES[-100:]
+        save_settings()
     except Exception as e:
         await interaction.followup.send(f"❌ Nisam uspio objaviti poruku: {e}", ephemeral=True); return
     await interaction.followup.send("✅ Poruka s gumbom objavljena.", ephemeral=True)
