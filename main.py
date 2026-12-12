@@ -5749,14 +5749,8 @@ async def on_ready():
     # čak i ako nešto kasnije u on_ready pukne.
     synced_guilds = 0
     for guild in bot.guilds:
-        try:
-            bot.tree.copy_global_to(guild=guild)
-            synced = await bot.tree.sync(guild=guild)
+        if await _sync_guild_commands(guild) is not None:
             synced_guilds += 1
-            print(f"✅ Guild sync ({guild.name}): {len(synced)} komandi registrirano")
-        except Exception as e:
-            detail = getattr(e, 'text', '') or ''
-            print(f"❌ Guild sync greška ({guild.name}): {e} {detail}")
     print(f"✅ Slash komande sinkronizirane na {synced_guilds} server(a); definirano ukupno: {len(bot.tree.get_commands())}.")
     if synced_guilds == 0:
         print("⚠️ Nijedan guild nije sinkroniziran! Koristi !sync u Discord kanalu.")
@@ -5803,8 +5797,25 @@ async def on_ready():
 
 
 
+async def _sync_guild_commands(guild):
+    """Registrira slash komande na jedan server. Vraća broj komandi ili None ako je sync pao."""
+    try:
+        bot.tree.copy_global_to(guild=guild)
+        synced = await bot.tree.sync(guild=guild)
+        print(f"✅ Guild sync ({guild.name}): {len(synced)} komandi registrirano")
+        return len(synced)
+    except Exception as e:
+        detail = getattr(e, 'text', '') or ''
+        print(f"❌ Guild sync greška ({guild.name}): {e} {detail}")
+        if 'Missing Access' in f"{e} {detail}" or getattr(e, 'status', None) == 403:
+            print(f"⚠️ {guild.name}: bot je vjerojatno dodan bez scope-a 'applications.commands' — dodaj ga ponovno s tim scope-om.")
+        return None
+
+
 @bot.event
 async def on_guild_join(guild):
+    # Bot dodan dok radi: odmah registriraj komande na novom serveru (prije se to radilo samo u on_ready).
+    await _sync_guild_commands(guild)
     for channel in guild.text_channels:
         if channel.permissions_for(guild.me).send_messages:
             embed = NHEmbed(
