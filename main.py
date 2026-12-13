@@ -263,6 +263,9 @@ class GuildState:
         self.current_event_message = None
         self.inf_bot_online = None
         self.inf_event_msg_ids = []
+        self.inf_event_msg_channels = {}
+        self.inf_cleanup_jobs = []
+        self.list_event_messages = {}  # RP/BIZ: vrsta -> {id poruke: kanal}
         # --- stanje RP
         self.rp_last_winner_id = None
         self.rp_winner_history = []
@@ -307,6 +310,10 @@ class GuildState:
             'rp_last_winner_id': self.rp_last_winner_id, 'rp_winner_history': self.rp_winner_history,
             'biz_last_winner_id': self.biz_last_winner_id, 'biz_winner_history': self.biz_winner_history,
             'inf_bot_online': self.inf_bot_online,
+            'inf_event_msg_ids': list(self.inf_event_msg_ids),
+            'inf_event_msg_channels': dict(self.inf_event_msg_channels),
+            'inf_cleanup_jobs': _copy.deepcopy(self.inf_cleanup_jobs),
+            'list_event_messages': _copy.deepcopy(self.list_event_messages),
         }
 
     def _load_state(self):
@@ -315,6 +322,11 @@ class GuildState:
             return
         self.BAN_USERS.update(int(x) for x in saved.get('ban_users', []))
         self.BLACKLIST_USERS.update(int(x) for x in saved.get('blacklist_users', []))
+        self.inf_event_msg_ids = [int(x) for x in saved.get('inf_event_msg_ids', [])]
+        self.inf_event_msg_channels = {int(k): int(v) for k, v in saved.get('inf_event_msg_channels', {}).items()}
+        self.inf_cleanup_jobs = list(saved.get('inf_cleanup_jobs') or [])
+        self.list_event_messages = {kind: {int(mid): int(cid) for mid, cid in messages.items()}
+                                    for kind, messages in saved.get('list_event_messages', {}).items()}
         self.last_winner_id = saved.get('last_winner_id')
         self.winner_history = list(saved.get('winner_history') or [])
         self.rp_last_winner_id = saved.get('rp_last_winner_id')
@@ -652,30 +664,100 @@ async def _get_channel(channel_id: int):
 
 INF_DELETE_AFTER_MIN = 10   # poruke INF liste brišu se ovoliko minuta NAKON kraja
 
+def _inf_persist_cleanup():
+    """Spremi lokacije poruka i rokove odmah, ne tek pri periodičnom spremanju."""
+    st = _gs()
+    _gwrite(STATE_KEY, st.state_snapshot())
+
+
 async def _inf_send(channel, *args, **kwargs):
-    """Pošalje poruku i zapamti je da se obriše 10 min nakon kraja INF liste."""
+    """Zapamti i stvarni kanal svake poruke INF liste."""
     msg = await channel.send(*args, **kwargs)
     _G.inf_event_msg_ids.append(msg.id)
+    _G.inf_event_msg_channels[msg.id] = channel.id
+    _inf_persist_cleanup()
     return msg
 
+
 def _inf_schedule_cleanup(channel_id):
-    """Zakazuje brisanje svih poruka ove INF liste za INF_DELETE_AFTER_MIN minuta."""
+    """Trajno zakaži brisanje 10 minuta nakon kraja; svaka poruka ima svoj kanal."""
     ids = list(_G.inf_event_msg_ids)
-    _G.inf_event_msg_ids.clear()
     if not ids:
         return
-    async def _run():
-        await asyncio.sleep(INF_DELETE_AFTER_MIN * 60)
-        ch = await _get_channel(channel_id)
+    by_channel = {}
+    for mid in ids:
+        cid = _G.inf_event_msg_channels.get(mid, channel_id)
+        by_channel.setdefault(cid, []).append(mid)
+    delete_ts = (datetime.now(TIMEZONE) + timedelta(minutes=INF_DELETE_AFTER_MIN)).timestamp()
+    for cid, message_ids in by_channel.items():
+        _G.inf_cleanup_jobs.append({
+            'channel_id': cid, 'message_ids': message_ids, 'delete_ts': delete_ts,
+        })
+    _G.inf_event_msg_ids.clear()
+    _G.inf_event_msg_channels.clear()
+    _inf_persist_cleanup()
+
+
+async def _list_send(kind, channel, *args, **kwargs):
+    """Prati RP/BIZ poruke u stvarnom kanalu i odmah spremi njihove lokacije."""
+    msg = await channel.send(*args, **kwargs)
+    _G.list_event_messages.setdefault(kind, {})[msg.id] = channel.id
+    _inf_persist_cleanup()
+    return msg
+
+
+def _list_schedule_cleanup(kind):
+    """RP/BIZ koriste isti trajni red brisanja kao INF, deset minuta nakon kraja."""
+    messages = _G.list_event_messages.pop(kind, {})
+    by_channel = {}
+    for mid, cid in messages.items():
+        by_channel.setdefault(cid, []).append(mid)
+    delete_ts = (datetime.now(TIMEZONE) + timedelta(minutes=INF_DELETE_AFTER_MIN)).timestamp()
+    for cid, ids in by_channel.items():
+        _G.inf_cleanup_jobs.append({'channel_id': cid, 'message_ids': ids, 'delete_ts': delete_ts})
+    _inf_persist_cleanup()
+
+
+async def _inf_cleanup_once():
+    """Obriši dospjele poruke; nedostupan kanal ili greška ne gube raspored."""
+    now_ts = datetime.now(TIMEZONE).timestamp()
+    for job in list(_G.inf_cleanup_jobs):
+        if now_ts < max(float(job['delete_ts']), float(job.get('retry_ts', 0))):
+            continue
+        ch = await _get_channel(int(job['channel_id']))
         if ch is None:
-            return
-        for mid in ids:
+            job['retry_ts'] = now_ts + 60
+            _inf_persist_cleanup()
+            continue
+        # Nikad ne briši poruke drugog servera.
+        if getattr(getattr(ch, 'guild', None), 'id', None) != _cur_gid.get():
+            print(f"⚠️ INF brisanje: kanal {ch.id} ne pripada trenutnom serveru.")
+            job['retry_ts'] = now_ts + 60
+            _inf_persist_cleanup()
+            continue
+        deleted = 0
+        for mid in list(job['message_ids']):
             try:
-                await ch.get_partial_message(mid).delete()
-            except Exception:
-                pass  # već obrisano / nema dozvolu
-        print(f"🗑️ INF poruke obrisane ({len(ids)})")
-    asyncio.create_task(_run())
+                await ch.get_partial_message(int(mid)).delete()
+            except discord.NotFound:
+                pass  # poruka je već obrisana
+            except Exception as e:
+                print(f"⚠️ INF brisanje poruke {mid} u kanalu {ch.id} nije uspjelo: {e}; ponavljam za 60 s.")
+                continue
+            job['message_ids'].remove(mid)
+            deleted += 1
+            _inf_persist_cleanup()
+        if not job['message_ids']:
+            _G.inf_cleanup_jobs.remove(job)
+        else:
+            job['retry_ts'] = now_ts + 60
+        _inf_persist_cleanup()
+        print(f"🗑️ INF očišćene poruke: {deleted}; na čekanju: {len(job['message_ids'])}")
+
+
+@tasks.loop(seconds=10)
+async def inf_cleanup_scheduler():
+    await _for_each_guild(_inf_cleanup_once)
 
 async def _disable_event_message():
     """Disable the join/leave buttons on the current event message."""
@@ -1546,7 +1628,7 @@ class RPJoinButtonView(discord.ui.View):
                     await interaction.response.send_message(f"⭐ Ušao/la priority rolom! **{bn}** izbačen/a.", ephemeral=True)
                     await update_rp_message()
                     ch = bot.get_channel(_G.RP_CHANNEL_ID)
-                    if ch: await ch.send(f"⭐ **{nick}** ušao/la priority rolom i izbacio/la **{bn}** s RP liste!")
+                    if ch: await _list_send('rp', ch, f"⭐ **{nick}** ušao/la priority rolom i izbacio/la **{bn}** s RP liste!")
                 else:
                     await interaction.response.send_message(f"❌ Lista je puna ({_G.RP_MAX_SLOTS}/{_G.RP_MAX_SLOTS}).", ephemeral=True)
                 return
@@ -1618,7 +1700,7 @@ class BIZJoinButtonView(discord.ui.View):
                     await interaction.response.send_message(f"⭐ Ušao/la priority rolom! **{bn}** izbačen/a.", ephemeral=True)
                     await update_biz_message()
                     ch = bot.get_channel(_G.BIZ_CHANNEL_ID)
-                    if ch: await ch.send(f"⭐ **{nick}** ušao/la priority rolom i izbacio/la **{bn}** s BIZ liste!")
+                    if ch: await _list_send('biz', ch, f"⭐ **{nick}** ušao/la priority rolom i izbacio/la **{bn}** s BIZ liste!")
                 else:
                     await interaction.response.send_message(f"❌ Lista je puna ({_G.BIZ_MAX_SLOTS}/{_G.BIZ_MAX_SLOTS}).", ephemeral=True)
                 return
@@ -1702,9 +1784,9 @@ async def _run_rp_event(channel):
         _G.rp_participant_names.clear()
         embed = build_rp_embed()
         view = RPJoinButtonView()
-        msg = await channel.send(embed=embed, view=view)
+        msg = await _list_send('rp', channel, embed=embed, view=view)
         _G.rp_current_event_message = msg
-        await channel.send(f"@everyone 🎭 **RP lista je počela! Prvih {_G.RP_MAX_SLOTS} ulaze na listu! 🎭**")
+        await _list_send('rp', channel, f"@everyone 🎭 **RP lista je počela! Prvih {_G.RP_MAX_SLOTS} ulaze na listu! 🎭**")
         print(f"✅ RP Event started at {now.strftime('%H:%M')}")
 
     # VC REMINDER
@@ -1714,16 +1796,16 @@ async def _run_rp_event(channel):
     # DRAW
     if minute == _G.RP_DRAW_MINUTE and _G.rp_event_active:
         if len(_G.rp_current_participants) == 0:
-            await channel.send("😢 **Nitko nije na RP listi.**")
+            await _list_send('rp', channel, "😢 **Nitko nije na RP listi.**")
         else:
             winner_id, _G.rp_winner_history = _draw_winner(_G.rp_current_participants, _G.rp_winner_history, _G.BLACKLIST_USERS)
             if winner_id is None:
-                await channel.send("⚠️ **Nitko nije prihvatljiv za izvlačenje** — svi na blacklisti.")
+                await _list_send('rp', channel, "⚠️ **Nitko nije prihvatljiv za izvlačenje** — svi na blacklisti.")
             else:
                 _G.rp_last_winner_id = winner_id
                 w = bot.get_user(winner_id)
                 wm = w.mention if w else f"<@{winner_id}>"
-                await channel.send(f"🎭🎉 **RP pobjednik: {wm}!** 🎭")
+                await _list_send('rp', channel, f"🎭🎉 **RP pobjednik: {wm}!** 🎭")
         print(f"🎲 RP Draw done at {now.strftime('%H:%M')}")
 
     # END
@@ -1741,13 +1823,14 @@ async def _run_rp_event(channel):
                 m = guild.get_member(uid) if guild else None
                 star = "⭐ " if (_G.RP_PRIORITY_ROLE_ID and m and any(r.id == _G.RP_PRIORITY_ROLE_ID for r in m.roles)) else ""
                 name_parts.append(f"{star}{name}")
-            await channel.send(f"**RP Lista je:**\n{', '.join(name_parts)}")
+            await _list_send('rp', channel, f"**RP Lista je:**\n{', '.join(name_parts)}")
         _G.rp_event_active = False
         _G.rp_join_button_locked = False
         _archive_event('rp', _G.rp_current_participants, _G.rp_participant_names)
         _G.rp_current_participants = []
         _G.rp_participant_names.clear()
         await _disable_rp_event_message()
+        _list_schedule_cleanup('rp')
         print(f"🏁 RP Event finished at {now.strftime('%H:%M')}")
 
 async def _run_biz_event(channel):
@@ -1764,9 +1847,9 @@ async def _run_biz_event(channel):
         _G.biz_participant_names.clear()
         embed = build_biz_embed()
         view = BIZJoinButtonView()
-        msg = await channel.send(embed=embed, view=view)
+        msg = await _list_send('biz', channel, embed=embed, view=view)
         _G.biz_current_event_message = msg
-        await channel.send(f"@everyone 💼 **BIZ lista je počela! Prvih {_G.BIZ_MAX_SLOTS} ulaze! 💼**")
+        await _list_send('biz', channel, f"@everyone 💼 **BIZ lista je počela! Prvih {_G.BIZ_MAX_SLOTS} ulaze! 💼**")
         print(f"✅ BIZ Event started at {now.strftime('%H:%M')}")
 
     if _G.BIZ_VC_REMIND_MINUTE is not None and minute == _G.BIZ_VC_REMIND_MINUTE and _G.biz_event_active:
@@ -1774,16 +1857,16 @@ async def _run_biz_event(channel):
 
     if minute == _G.BIZ_DRAW_MINUTE and _G.biz_event_active:
         if len(_G.biz_current_participants) == 0:
-            await channel.send("😢 **Nitko nije na BIZ listi.**")
+            await _list_send('biz', channel, "😢 **Nitko nije na BIZ listi.**")
         else:
             winner_id, _G.biz_winner_history = _draw_winner(_G.biz_current_participants, _G.biz_winner_history, _G.BLACKLIST_USERS)
             if winner_id is None:
-                await channel.send("⚠️ **Nitko nije prihvatljiv za izvlačenje** — svi na blacklisti.")
+                await _list_send('biz', channel, "⚠️ **Nitko nije prihvatljiv za izvlačenje** — svi na blacklisti.")
             else:
                 _G.biz_last_winner_id = winner_id
                 w = bot.get_user(winner_id)
                 wm = w.mention if w else f"<@{winner_id}>"
-                await channel.send(f"💼🎉 **BIZ pobjednik: {wm}!** 💼")
+                await _list_send('biz', channel, f"💼🎉 **BIZ pobjednik: {wm}!** 💼")
         print(f"🎲 BIZ Draw done at {now.strftime('%H:%M')}")
 
     if minute == _G.BIZ_END_MINUTE and _G.biz_event_active:
@@ -1800,13 +1883,14 @@ async def _run_biz_event(channel):
                 m = guild.get_member(uid) if guild else None
                 star = "⭐ " if (_G.BIZ_PRIORITY_ROLE_ID and m and any(r.id == _G.BIZ_PRIORITY_ROLE_ID for r in m.roles)) else ""
                 name_parts.append(f"{star}{name}")
-            await channel.send(f"**BIZ Lista je:**\n{', '.join(name_parts)}")
+            await _list_send('biz', channel, f"**BIZ Lista je:**\n{', '.join(name_parts)}")
         _G.biz_event_active = False
         _G.biz_join_button_locked = False
         _archive_event('biz', _G.biz_current_participants, _G.biz_participant_names)
         _G.biz_current_participants = []
         _G.biz_participant_names.clear()
         await _disable_biz_event_message()
+        _list_schedule_cleanup('biz')
         print(f"🏁 BIZ Event finished at {now.strftime('%H:%M')}")
 
 async def _rp_event_scheduler_once():
@@ -1828,7 +1912,7 @@ async def _rp_event_scheduler_once():
         # 5-min reminder before start
         reminder_minute = (_G.RP_START_MINUTE - 5) % 60
         if minute == reminder_minute:
-            await channel.send("⏳ **RP lista počinje za 5 minuta — budite spremni! 🎭**")
+            await _list_send('rp', channel, "⏳ **RP lista počinje za 5 minuta — budite spremni! 🎭**")
         await _run_rp_event(channel)
     except Exception as e:
         print(f"❌ rp_event_scheduler error: {e}")
@@ -1856,7 +1940,7 @@ async def _biz_event_scheduler_once():
             return
         reminder_minute = (_G.BIZ_START_MINUTE - 5) % 60
         if minute == reminder_minute:
-            await channel.send("⏳ **BIZ lista počinje za 5 minuta — budite spremni! 💼**")
+            await _list_send('biz', channel, "⏳ **BIZ lista počinje za 5 minuta — budite spremni! 💼**")
         await _run_biz_event(channel)
     except Exception as e:
         print(f"❌ biz_event_scheduler error: {e}")
@@ -2549,9 +2633,9 @@ async def force_start_rp(interaction: discord.Interaction):
     ch = await _get_channel(_G.RP_CHANNEL_ID) or interaction.channel
     embed = build_rp_embed()
     view = RPJoinButtonView()
-    msg = await ch.send(embed=embed, view=view)
+    msg = await _list_send('rp', ch, embed=embed, view=view)
     _G.rp_current_event_message = msg
-    await ch.send(f"@everyone 🎭 **RP lista je počela! Prvih {_G.RP_MAX_SLOTS} ulaze! 🎭**")
+    await _list_send('rp', ch, f"@everyone 🎭 **RP lista je počela! Prvih {_G.RP_MAX_SLOTS} ulaze! 🎭**")
     await interaction.followup.send("✅ RP event pokrenut.", ephemeral=True)
 
     async def _auto_end_rp():
@@ -2561,19 +2645,20 @@ async def force_start_rp(interaction: discord.Interaction):
         _G.rp_join_button_locked = True
         await update_rp_message()
         if not _G.rp_current_participants:
-            await ch.send("😢 Nitko nije na RP listi. Event završen.")
+            await _list_send('rp', ch, "😢 Nitko nije na RP listi. Event završen.")
         else:
             winner_id, _G.rp_winner_history = _draw_winner(_G.rp_current_participants, _G.rp_winner_history, _G.BLACKLIST_USERS)
             if winner_id:
                 _G.rp_last_winner_id = winner_id
                 w = bot.get_user(winner_id)
-                await ch.send(f"🎭🎉 **RP pobjednik: {w.mention if w else f'<@{winner_id}>'}!**")
+                await _list_send('rp', ch, f"🎭🎉 **RP pobjednik: {w.mention if w else f'<@{winner_id}>'}!**")
         _G.rp_event_active = False
         _G.rp_join_button_locked = False
         _archive_event('rp', _G.rp_current_participants, _G.rp_participant_names)
         _G.rp_current_participants = []
         _G.rp_participant_names.clear()
         await _disable_rp_event_message()
+        _list_schedule_cleanup('rp')
     asyncio.create_task(_auto_end_rp())
 
 @bot.tree.command(name="rp_force_end", description="Zaustavlja RP event bez izvlačenja.")
@@ -2589,6 +2674,7 @@ async def force_end_rp(interaction: discord.Interaction):
     _G.rp_current_participants = []
     _G.rp_participant_names.clear()
     await _disable_rp_event_message()
+    _list_schedule_cleanup('rp')
     await interaction.followup.send("⏹️ RP event force-stopan.", ephemeral=True)
 
 @bot.tree.command(name="biz_force_start", description="Ručno pokreće BIZ event odmah.")
@@ -2608,9 +2694,9 @@ async def force_start_biz(interaction: discord.Interaction):
     ch = await _get_channel(_G.BIZ_CHANNEL_ID) or interaction.channel
     embed = build_biz_embed()
     view = BIZJoinButtonView()
-    msg = await ch.send(embed=embed, view=view)
+    msg = await _list_send('biz', ch, embed=embed, view=view)
     _G.biz_current_event_message = msg
-    await ch.send(f"@everyone 💼 **BIZ lista je počela! Prvih {_G.BIZ_MAX_SLOTS} ulaze! 💼**")
+    await _list_send('biz', ch, f"@everyone 💼 **BIZ lista je počela! Prvih {_G.BIZ_MAX_SLOTS} ulaze! 💼**")
     await interaction.followup.send("✅ BIZ event pokrenut.", ephemeral=True)
 
     async def _auto_end_biz():
@@ -2620,19 +2706,20 @@ async def force_start_biz(interaction: discord.Interaction):
         _G.biz_join_button_locked = True
         await update_biz_message()
         if not _G.biz_current_participants:
-            await ch.send("😢 Nitko nije na BIZ listi. Event završen.")
+            await _list_send('biz', ch, "😢 Nitko nije na BIZ listi. Event završen.")
         else:
             winner_id, _G.biz_winner_history = _draw_winner(_G.biz_current_participants, _G.biz_winner_history, _G.BLACKLIST_USERS)
             if winner_id:
                 _G.biz_last_winner_id = winner_id
                 w = bot.get_user(winner_id)
-                await ch.send(f"💼🎉 **BIZ pobjednik: {w.mention if w else f'<@{winner_id}>'}!**")
+                await _list_send('biz', ch, f"💼🎉 **BIZ pobjednik: {w.mention if w else f'<@{winner_id}>'}!**")
         _G.biz_event_active = False
         _G.biz_join_button_locked = False
         _archive_event('biz', _G.biz_current_participants, _G.biz_participant_names)
         _G.biz_current_participants = []
         _G.biz_participant_names.clear()
         await _disable_biz_event_message()
+        _list_schedule_cleanup('biz')
     asyncio.create_task(_auto_end_biz())
 
 @bot.tree.command(name="biz_force_end", description="Zaustavlja BIZ event bez izvlačenja.")
@@ -2648,6 +2735,7 @@ async def force_end_biz(interaction: discord.Interaction):
     _G.biz_current_participants = []
     _G.biz_participant_names.clear()
     await _disable_biz_event_message()
+    _list_schedule_cleanup('biz')
     await interaction.followup.send("⏹️ BIZ event force-stopan.", ephemeral=True)
 
 @bot.tree.command(name="rp_reroll", description="Bira novog RP pobjednika — lista ostaje ista.")
@@ -2861,7 +2949,7 @@ async def remind_rp(interaction: discord.Interaction):
     if not ch:
         await interaction.response.send_message("❌ RP kanal nije pronađen.", ephemeral=True); return
     await interaction.response.send_message("✅ Podsjetnik poslan.", ephemeral=True)
-    await ch.send(f"⏳ **RP lista počinje za malo — :{str(_G.RP_START_MINUTE).zfill(2)}! Budite spremni! 🎭**")
+    await _list_send('rp', ch, f"⏳ **RP lista počinje za malo — :{str(_G.RP_START_MINUTE).zfill(2)}! Budite spremni! 🎭**")
 
 @bot.tree.command(name="biz_remind", description="Ručno šalje podsjetnik za BIZ event.")
 @app_commands.default_permissions(administrator=True)
@@ -2870,7 +2958,7 @@ async def remind_biz(interaction: discord.Interaction):
     if not ch:
         await interaction.response.send_message("❌ BIZ kanal nije pronađen.", ephemeral=True); return
     await interaction.response.send_message("✅ Podsjetnik poslan.", ephemeral=True)
-    await ch.send(f"⏳ **BIZ lista počinje za malo — :{str(_G.BIZ_START_MINUTE).zfill(2)}! Budite spremni! 💼**")
+    await _list_send('biz', ch, f"⏳ **BIZ lista počinje za malo — :{str(_G.BIZ_START_MINUTE).zfill(2)}! Budite spremni! 💼**")
 
 @bot.tree.command(name="rp_vc_remind", description="Odmah šalje DM svima na RP listi.")
 @app_commands.default_permissions(administrator=True)
@@ -3182,7 +3270,7 @@ async def force_start(interaction: discord.Interaction):
             return
         _G.join_button_locked = True
         await update_message()
-        ch = interaction.channel
+        # Koristi kanal u kojem je lista zaista objavljena, ne kanal komande.
         guild = ch.guild if ch else None
         if len(_G.current_participants) == 0:
             await _inf_send(ch, "😢 No one joined. Event cancelled.")
@@ -4842,14 +4930,14 @@ async def helpbonus(interaction: discord.Interaction):
 # SFERE EVENT
 #  /sfere_panel objavi poruku s gumbom "Lista" -> klik otvara prozor s pitanjem kad se lista zatvara
 #  -> bot objavi listu; u upisano vrijeme briše poruku za ulazak (+ najavu i bilješke), sprema kopiju
-#  u arhivu (/zadnja_lista) i objavi gotov popis; popis se briše 6 min nakon objave.
+#  u arhivu (/zadnja_lista) i objavi gotov popis; popis se briše 10 min nakon objave.
 #  Može biti više lista istovremeno.
 # ==========================================
 SFERE_KEY = 'sfere.json'
 SFERE_SETTINGS_KEY = 'sfere_settings.json'
 SFERE_DEFAULT_SLOTS = 10
 SFERE_MAX_SLOTS = 50
-SFERE_LIST_DELETE_MIN = 6      # gotov popis se briše ovoliko minuta nakon objave
+SFERE_LIST_DELETE_MIN = 10      # gotov popis se briše ovoliko minuta nakon objave
 SFERE_LATE_GRACE_MIN = 2       # ako je bot zakasnio više od ovoga, ne objavljuje popis, samo počisti
 
 # Po serveru (GuildState): SFERE_PRIORITY_ROLE_ID, SFERE_KICK_ROLE_IDS (rolovi koji smiju micati ljude s liste; admini uvijek),
@@ -5149,15 +5237,19 @@ async def _sfere_close(ev):
     ev['delete_ts'] = (datetime.now(TIMEZONE) + timedelta(minutes=SFERE_LIST_DELETE_MIN)).timestamp()
     _sfere_persist()   # prvo zapiši da se zatvaranje ne ponavlja ako nešto pukne
     channel = await _get_channel(ev['channel_id'])
-    if channel is None:
+    if channel is None or getattr(getattr(channel, 'guild', None), 'id', None) != _cur_gid.get():
         return
     # 1) obriši poruku s gumbima za ulazak, @everyone najavu i bilješke o priority izbacivanju
     for mid in list(ev['msg_ids']):
         try:
             await channel.get_partial_message(mid).delete()
-        except Exception:
-            pass  # već obrisano / nema dozvolu
-    ev['msg_ids'] = []
+        except discord.NotFound:
+            pass
+        except Exception as e:
+            print(f"⚠️ Sfere brisanje {mid}: {e}; poruka ostaje za ponovni pokušaj.")
+            continue
+        ev['msg_ids'].remove(mid)
+        _sfere_persist()
     # 2) objavi gotov popis (osim ako je bot jako zakasnio)
     if datetime.now(TIMEZONE) > end_at + timedelta(minutes=SFERE_LATE_GRACE_MIN):
         ev['delete_ts'] = 0   # zakasnjeli popis nema smisla — samo počisti
@@ -5176,6 +5268,7 @@ async def _sfere_close(ev):
         for chunk in _chunk_lines(lines):
             m = await channel.send(chunk)
             ev['list_msg_ids'].append(m.id)
+            _sfere_persist()
     except Exception as e:
         print(f"⚠️ sfere close send: {e}")
     ev['delete_ts'] = (datetime.now(TIMEZONE) + timedelta(minutes=SFERE_LIST_DELETE_MIN)).timestamp()
@@ -5183,21 +5276,33 @@ async def _sfere_close(ev):
     print(f"🔒 Sfere lista {ev['id']} zatvorena, popis poslan (briše se za {SFERE_LIST_DELETE_MIN} min)")
 
 async def _sfere_cleanup(ev):
-    """Brisanje popisa (6 min nakon objave) ili /sfere_kraj: obriši preostale poruke i zaboravi listu.
-    Kopija u arhivi (/zadnja_lista) ostaje."""
-    if not ev.get('locked'):   # /sfere_kraj prije zatvaranja — svejedno spremi arhivu
+    """Obriši poruke nakon 10 min; neuspjele pokušaje sačuvaj, arhiva ostaje."""
+    if not ev.get('locked'):
         _archive_event('sfere', ev['participants'][:ev['max_slots']], ev['names'], ev['channel_id'], ref=ev['id'],
                        extra={'sfera': _sfere_end_at(ev).strftime('%d.%m. %H:%M'), 'mode': ev.get('mode'), 'target': _sfere_target(ev) or None})
+    ev['locked'] = True
+    ev['delete_ts'] = 0
+    channel = await _get_channel(ev['channel_id'])
+    if channel is not None and getattr(getattr(channel, 'guild', None), 'id', None) == _cur_gid.get():
+        for key in ('msg_ids', 'list_msg_ids'):
+            for mid in list(ev.get(key, [])):
+                try:
+                    await channel.get_partial_message(mid).delete()
+                except discord.NotFound:
+                    pass
+                except Exception as e:
+                    print(f"⚠️ Sfere brisanje {mid}: {e}; ponavljam za 60 s.")
+                    continue
+                ev[key].remove(mid)
+                _sfere_persist()
+    if ev.get('msg_ids') or ev.get('list_msg_ids'):
+        ev['retry_ts'] = datetime.now(TIMEZONE).timestamp() + 60
+        _sfere_persist()
+        return False
     _G.sfere_events.pop(ev['id'], None)
     _sfere_persist()
-    channel = await _get_channel(ev['channel_id'])
-    if channel is not None:
-        for mid in list(ev.get('msg_ids', [])) + list(ev.get('list_msg_ids', [])):
-            try:
-                await channel.get_partial_message(mid).delete()
-            except Exception:
-                pass  # već obrisano / nema dozvolu
     print(f"🗑️ Sfere lista {ev['id']} obrisana")
+    return True
 
 async def _sfere_scheduler_once():
     now = datetime.now(TIMEZONE)
@@ -5205,7 +5310,7 @@ async def _sfere_scheduler_once():
         try:
             if ev['locked']:
                 dts = ev.get('delete_ts')
-                if dts is not None and now.timestamp() >= float(dts):
+                if dts is not None and now.timestamp() >= max(float(dts), float(ev.get('retry_ts', 0))):
                     await _sfere_cleanup(ev)
             elif now >= _sfere_end_at(ev):
                 await _sfere_close(ev)
@@ -5238,6 +5343,7 @@ async def _sfere_restore():
                 'target': str(raw.get('target') or ''),
                 'delete_ts': float(raw['delete_ts']) if raw.get('delete_ts') is not None else None,
                 'owner_id': int(raw['owner_id']) if raw.get('owner_id') else None,
+                'retry_ts': float(raw.get('retry_ts') or 0),
             }
             if ev['locked'] and ev['delete_ts'] is None:
                 # staro stanje (prije promjene) — zaključanu listu počisti odmah
@@ -5428,7 +5534,8 @@ async def sfere_kraj(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
     for ev in targets:
         await _sfere_cleanup(ev)
-    await interaction.followup.send(f"🗑️ Obrisano Sfere lista: {len(targets)}.", ephemeral=True)
+    pending = sum(ev['id'] in _G.sfere_events for ev in targets)
+    await interaction.followup.send(f"🗑️ Obrisano Sfere lista: {len(targets) - pending}. Na čekanju za ponovni pokušaj: {pending}.", ephemeral=True)
 
 
 # ==========================================
@@ -6162,6 +6269,8 @@ async def on_ready():
         bot.add_dynamic_items(VApproveButton, VRejectButton, VRankSelect, VOpenButton, VCopyRoleButton)
     except Exception as e:
         print(f"❌ Dynamic items (gumbi verifikacije) nisu registrirani: {e} — provjeri discord.py>=2.4")
+    if not inf_cleanup_scheduler.is_running():
+        inf_cleanup_scheduler.start()
     if not event_scheduler.is_running():
         event_scheduler.start()
     if not vc_status_refresh.is_running():
